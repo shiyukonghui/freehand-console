@@ -42,17 +42,49 @@ fn parse_flag(raw: &str, default: bool) -> bool {
     }
 }
 
-/// UI -> actor. One command yields at most one terminal event.
+/// One row in the sandbox list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SandboxInfo {
+    pub name: String,
+    pub phase: String,
+    pub workspace: String,
+    pub id: String,
+}
+
+/// User input for creating a sandbox. Command is split on whitespace into argv.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CreateSandboxRequest {
+    pub name: String,
+    pub image: String,
+    pub command: String,
+}
+
+impl CreateSandboxRequest {
+    pub fn command_args(&self) -> Vec<String> {
+        self.command.split_whitespace().map(str::to_owned).collect()
+    }
+}
+
+/// UI -> actor. Each command produces at least one event.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
     RefreshHealth,
+    ListSandboxes,
+    CreateSandbox(CreateSandboxRequest),
+    DeleteSandbox(String),
+    WatchLogs(String),
+    StopLogs,
     Shutdown,
 }
 
-/// actor -> UI. Error strings never contain credentials.
+/// actor -> UI. Error and notice strings never contain credentials.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
     Health { version: String, status: String },
+    Sandboxes(Vec<SandboxInfo>),
+    Notice(String),
+    Log { name: String, level: String, message: String },
+    LogEnded { name: String, reason: String },
     Error(String),
 }
 
@@ -75,5 +107,15 @@ mod tests {
         let c = GatewayConfig::from_values("https://gw:1", false);
         assert_eq!(c.endpoint, "https://gw:1");
         assert!(!c.insecure_skip_verify);
+    }
+
+    #[test]
+    fn command_splits_into_argv() {
+        let req = CreateSandboxRequest {
+            name: "sb".into(),
+            image: "img:1".into(),
+            command: "  sleep   infinity  ".into(),
+        };
+        assert_eq!(req.command_args(), vec!["sleep", "infinity"]);
     }
 }

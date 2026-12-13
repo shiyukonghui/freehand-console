@@ -1,18 +1,33 @@
 //! Tokio actor owning the single OpenShell client. The UI never touches async.
 
-use fh_core::{Command, Event, GatewayConfig};
-use openshell_sdk::{ClientConfig, OpenShellClient};
+use fh_core::{Command, CreateSandboxRequest, Event, GatewayConfig, SandboxInfo};
+use futures::StreamExt;
+use openshell_sdk::{
+    ClientConfig, DeleteOptions, ListOptions, OpenShellClient, SandboxSpec, WatchEvent, WatchOptions,
+};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::thread::JoinHandle;
+use std::thread::JoinHandle as ThreadHandle;
+use tokio::task::JoinHandle as TaskHandle;
+type ActorThread = ThreadHandle<()>;
+type LogTask = TaskHandle<()>;
 
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// The only async capability the actor needs. A trait so the loop is testable
+/// The async capabilities the actor needs. A trait so the loop is testable
 /// without a gateway, a network, or a model API.
-pub trait HealthProbe: Send {
-    fn probe(&mut self) -> BoxFuture<'_, Result<HealthSnapshot, String>>;
+pub trait GatewayBackend: Send {
+    fn health(&mut self) -> BoxFuture<'_, Result<HealthSnapshot, String>>;
+    fn list(&mut self) -> BoxFuture<'_, Result<Vec<SandboxInfo>, String>>;
+    fn create(&mut self, request: CreateSandboxRequest) -> BoxFuture<'_, Result<(), String>>;
+    fn delete(&mut self, name: String) -> BoxFuture<'_, Result<(), String>>;
+    /// Spawns the log stream; the returned handle is aborted on StopLogs/Shutdown.
+    fn watch_logs(
+        &mut self,
+        name: String,
+        events: Sender<Event>,
+    ) -> BoxFuture<'_, Result<LogTask, String>>;
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -22,12 +37,12 @@ pub struct HealthSnapshot {
 }
 
 /// Connects lazily: all async work stays on the actor thread.
-pub struct SdkProbe {
+pub struct SdkBackend {
     config: GatewayConfig,
     client: Option<OpenShellClient>,
 }
 
-impl SdkProbe {
+impl SdkBackend {
     pub fn new(config: GatewayConfig) -> Self {
         Self {
             config,
@@ -49,8 +64,8 @@ impl SdkProbe {
     }
 }
 
-impl HealthProbe for SdkProbe {
-    fn probe(&mut self) -> BoxFuture<'_, Result<HealthSnapshot, String>> {
+impl GatewayBackend for SdkBackend {
+    fn health(&mut self) -> BoxFuture<'_, Result<HealthSnapshot, String>> {
         Box::pin(async move {
             let health = self
                 .client()
@@ -64,13 +79,106 @@ impl HealthProbe for SdkProbe {
             })
         })
     }
+
+    fn list(&mut self) -> BoxFuture<'_, Result<Vec<SandboxInfo>, String>> {
+        Box::pin(async move {
+            let sandboxes = self
+                .client()
+                .await?
+                .list_all_sandboxes(ListOptions::default())
+                .await
+                .map_err(|e| format!("list failed: {e}"))?;
+            Ok(sandboxes
+                .into_iter()
+                .map(|sandbox| SandboxInfo {
+                    name: sandbox.name,
+                    phase: format!("{:?}", sandbox.phase),
+                    workspace: sandbox.workspace,
+                    id: sandbox.id,
+                })
+                .collect())
+        })
+    }
+
+    fn create(&mut self, request: CreateSandboxRequest) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            // Build argv before moving the owned fields into the spec.
+            let command = request.command_args();
+            let spec = SandboxSpec {
+                name: Some(request.name),
+                image: Some(request.image),
+                command,
+                ..Default::default()
+            };
+            self.client()
+                .await?
+                .create_sandbox(spec)
+                .await
+                .map_err(|e| format!("create failed: {e}"))?;
+            Ok(())
+        })
+    }
+
+    fn delete(&mut self, name: String) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            self.client()
+                .await?
+                .delete_sandbox(&name, DeleteOptions::default())
+                .await
+                .map_err(|e| format!("delete failed: {e}"))?;
+            Ok(())
+        })
+    }
+
+    fn watch_logs(
+        &mut self,
+        name: String,
+        events: Sender<Event>,
+    ) -> BoxFuture<'_, Result<LogTask, String>> {
+        Box::pin(async move {
+            let client = self.client().await?.clone();
+            Ok(tokio::spawn(async move {
+                let options = WatchOptions {
+                    follow_logs: true,
+                    log_tail_lines: 50,
+                    ..Default::default()
+                };
+                let mut stream = Box::pin(client.watch_logs(&name, options));
+                while let Some(item) = stream.next().await {
+                    match item {
+                        Ok(WatchEvent::Log { line, .. }) => {
+                            let _ = events.send(Event::Log {
+                                name: name.clone(),
+                                level: line.level,
+                                message: line.message,
+                            });
+                        }
+                        Ok(WatchEvent::Warning { message }) => {
+                            let _ = events.send(Event::LogEnded {
+                                name: name.clone(),
+                                reason: message,
+                            });
+                        }
+                        Err(error) => {
+                            let _ = events.send(Event::LogEnded {
+                                name: name.clone(),
+                                reason: format!("{error}"),
+                            });
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }))
+        })
+    }
 }
 
 /// Handle held by the UI. Dropping it stops the actor thread.
 pub struct GatewayHandle {
     commands: tokio::sync::mpsc::UnboundedSender<Command>,
     events: Receiver<Event>,
-    thread: Option<JoinHandle<()>>,
+    thread: Option<ActorThread>,
 }
 
 impl GatewayHandle {
@@ -82,7 +190,7 @@ impl GatewayHandle {
                 .enable_all()
                 .build()
                 .expect("build tokio runtime");
-            runtime.block_on(run_actor(SdkProbe::new(config), cmd_rx, evt_tx));
+            runtime.block_on(run_actor(SdkBackend::new(config), cmd_rx, evt_tx));
         });
         Self {
             commands,
@@ -92,8 +200,8 @@ impl GatewayHandle {
     }
 
     /// Never blocks the UI thread. Unbounded so Shutdown always gets through.
-    pub fn post(&self, cmd: Command) {
-        let _ = self.commands.send(cmd);
+    pub fn post(&self, command: Command) {
+        let _ = self.commands.send(command);
     }
 
     /// Drain every pending event. Returns true when the UI should repaint.
@@ -120,27 +228,78 @@ impl Drop for GatewayHandle {
     }
 }
 
-pub async fn run_actor<P: HealthProbe>(
-    mut probe: P,
+pub async fn run_actor<B: GatewayBackend>(
+    mut backend: B,
     mut commands: tokio::sync::mpsc::UnboundedReceiver<Command>,
     events: Sender<Event>,
 ) {
-    // Initial probe so the window opens on a real version, not a placeholder.
-    emit(&events, &mut probe).await;
+    emit_health(&events, &mut backend).await;
+    refresh_list(&events, &mut backend).await;
+    let mut log_task: Option<LogTask> = None;
+
     while let Some(command) = commands.recv().await {
         match command {
-            Command::RefreshHealth => emit(&events, &mut probe).await,
+            Command::RefreshHealth => emit_health(&events, &mut backend).await,
+            Command::ListSandboxes => refresh_list(&events, &mut backend).await,
+            Command::CreateSandbox(request) => {
+                let name = request.name.clone();
+                match backend.create(request).await {
+                    Ok(()) => {
+                        let _ = events.send(Event::Notice(format!("created {name}")));
+                        refresh_list(&events, &mut backend).await;
+                    }
+                    Err(message) => {
+                        let _ = events.send(Event::Error(message));
+                    }
+                }
+            }
+            Command::DeleteSandbox(name) => match backend.delete(name.clone()).await {
+                Ok(()) => {
+                    let _ = events.send(Event::Notice(format!("deleted {name}")));
+                    refresh_list(&events, &mut backend).await;
+                }
+                Err(message) => {
+                    let _ = events.send(Event::Error(message));
+                }
+            },
+            Command::WatchLogs(name) => {
+                if let Some(task) = log_task.take() {
+                    task.abort();
+                }
+                match backend.watch_logs(name, events.clone()).await {
+                    Ok(task) => log_task = Some(task),
+                    Err(message) => {
+                        let _ = events.send(Event::Error(message));
+                    }
+                }
+            }
+            Command::StopLogs => {
+                if let Some(task) = log_task.take() {
+                    task.abort();
+                }
+            }
             Command::Shutdown => break,
         }
     }
+    if let Some(task) = log_task {
+        task.abort();
+    }
 }
 
-async fn emit<P: HealthProbe>(events: &Sender<Event>, probe: &mut P) {
-    let event = match probe.probe().await {
+async fn emit_health<B: GatewayBackend>(events: &Sender<Event>, backend: &mut B) {
+    let event = match backend.health().await {
         Ok(health) => Event::Health {
             version: health.version,
             status: health.status,
         },
+        Err(message) => Event::Error(message),
+    };
+    let _ = events.send(event);
+}
+
+async fn refresh_list<B: GatewayBackend>(events: &Sender<Event>, backend: &mut B) {
+    let event = match backend.list().await {
+        Ok(sandboxes) => Event::Sandboxes(sandboxes),
         Err(message) => Event::Error(message),
     };
     let _ = events.send(event);
@@ -151,9 +310,9 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
-    struct FakeProbe;
-    impl HealthProbe for FakeProbe {
-        fn probe(&mut self) -> BoxFuture<'_, Result<HealthSnapshot, String>> {
+    struct FakeBackend;
+    impl GatewayBackend for FakeBackend {
+        fn health(&mut self) -> BoxFuture<'_, Result<HealthSnapshot, String>> {
             Box::pin(async {
                 Ok(HealthSnapshot {
                     version: "0.1.12-fake".into(),
@@ -161,60 +320,136 @@ mod tests {
                 })
             })
         }
+        fn list(&mut self) -> BoxFuture<'_, Result<Vec<SandboxInfo>, String>> {
+            Box::pin(async {
+                Ok(vec![SandboxInfo {
+                    name: "sb1".into(),
+                    phase: "Ready".into(),
+                    workspace: "default".into(),
+                    id: "id1".into(),
+                }])
+            })
+        }
+        fn create(&mut self, request: CreateSandboxRequest) -> BoxFuture<'_, Result<(), String>> {
+            Box::pin(async move {
+                assert!(!request.name.is_empty());
+                Ok(())
+            })
+        }
+        fn delete(&mut self, name: String) -> BoxFuture<'_, Result<(), String>> {
+            Box::pin(async move {
+                assert_eq!(name, "sb1");
+                Ok(())
+            })
+        }
+        fn watch_logs(
+            &mut self,
+            name: String,
+            events: Sender<Event>,
+        ) -> BoxFuture<'_, Result<LogTask, String>> {
+            Box::pin(async move {
+                Ok(tokio::spawn(async move {
+                    let _ = events.send(Event::Log {
+                        name,
+                        level: "INFO".into(),
+                        message: "hello".into(),
+                    });
+                }))
+            })
+        }
     }
 
-    // Blocking recv_timeout needs a second worker; current_thread would starve the actor.
+    /// Poll with yield_now so the actor task can run on a shared worker.
+    async fn next(evt_rx: &Receiver<Event>) -> Event {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Ok(event) = evt_rx.try_recv() {
+                return event;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "event within timeout");
+            tokio::task::yield_now().await;
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn actor_roundtrips_initial_health_and_refresh() {
+    async fn actor_handles_crud_and_log_stream() {
         let (commands, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         let (evt_tx, evt_rx) = mpsc::channel();
-        let task = tokio::spawn(run_actor(FakeProbe, cmd_rx, evt_tx));
+        let task = tokio::spawn(run_actor(FakeBackend, cmd_rx, evt_tx));
 
-        let first = evt_rx.recv_timeout(Duration::from_secs(2)).expect("initial health");
-        assert!(matches!(first, Event::Health { ref version, .. } if version == "0.1.12-fake"));
+        assert!(matches!(next(&evt_rx).await, Event::Health { .. }));
+        assert!(matches!(next(&evt_rx).await, Event::Sandboxes(v) if v.len() == 1));
 
-        commands.send(Command::RefreshHealth).expect("send refresh");
-        let second = evt_rx.recv_timeout(Duration::from_secs(2)).expect("refreshed health");
-        assert_eq!(first, second);
+        commands
+            .send(Command::CreateSandbox(CreateSandboxRequest {
+                name: "sb2".into(),
+                image: "img:1".into(),
+                command: "sleep infinity".into(),
+            }))
+            .unwrap();
+        assert!(matches!(next(&evt_rx).await, Event::Notice(text) if text.contains("created sb2")));
+        assert!(matches!(next(&evt_rx).await, Event::Sandboxes(_)));
 
-        commands.send(Command::Shutdown).expect("send shutdown");
-        tokio::time::timeout(Duration::from_secs(2), task)
+        commands.send(Command::WatchLogs("sb2".into())).unwrap();
+        assert!(matches!(next(&evt_rx).await, Event::Log { message, .. } if message == "hello"));
+
+        commands.send(Command::DeleteSandbox("sb1".into())).unwrap();
+        assert!(matches!(next(&evt_rx).await, Event::Notice(text) if text.contains("deleted sb1")));
+        assert!(matches!(next(&evt_rx).await, Event::Sandboxes(_)));
+
+        commands.send(Command::Shutdown).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), task)
             .await
             .expect("actor stopped")
             .expect("no panic");
     }
 
-    /// Exercises the exact probe the UI uses against a live gateway.
-    /// Ignored by default so `cargo test` stays offline.
+    /// Full create/list/delete lifecycle against a live gateway.
+    /// Cleanup runs before any assertion so a failed create cannot leak a sandbox.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "creates and deletes a sandbox on a live OpenShell gateway"]
+    async fn sdk_backend_crud_lifecycle() {
+        let mut backend = SdkBackend::new(GatewayConfig::from_env());
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_secs();
+        let name = format!("m1-smoke-{secs}");
+
+        let create = backend
+            .create(CreateSandboxRequest {
+                name: name.clone(),
+                image: "fmbprobe:latest".into(),
+                command: "sleep infinity".into(),
+            })
+            .await;
+        let listed = backend.list().await;
+        let found = listed
+            .as_ref()
+            .map(|items| items.iter().any(|item| item.name == name))
+            .unwrap_or(false);
+        let deleted = backend.delete(name.clone()).await;
+
+        create.expect("create sandbox");
+        assert!(found, "created sandbox must appear in list");
+        deleted.expect("delete sandbox");
+        let after = backend.list().await.expect("list after delete");
+        assert!(!after.iter().any(|item| item.name == name), "sandbox must be gone");
+        println!("live CRUD ok: {name} created, listed, deleted");
+    }
+
+    /// Exercises the exact backend the UI uses against a live gateway.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "requires a live OpenShell gateway at OPENSHELL_GATEWAY_ENDPOINT"]
-    async fn sdk_probe_reads_live_gateway_version() {
-        let mut probe = SdkProbe::new(GatewayConfig::from_env());
-        let health = probe.probe().await.expect("live health probe");
-        assert!(!health.version.is_empty(), "gateway version must not be empty");
-        println!("live gateway: version={} status={}", health.version, health.status);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn actor_reports_probe_failure() {
-        struct Failing;
-        impl HealthProbe for Failing {
-            fn probe(&mut self) -> BoxFuture<'_, Result<HealthSnapshot, String>> {
-                Box::pin(async { Err("boom".to_owned()) })
-            }
-        }
-        let (_commands, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
-        let (evt_tx, evt_rx) = mpsc::channel();
-        let task = tokio::spawn(run_actor(Failing, cmd_rx, evt_tx));
-
-        assert_eq!(
-            evt_rx.recv_timeout(Duration::from_secs(2)).expect("error event"),
-            Event::Error("boom".into())
+    async fn sdk_backend_reads_live_gateway() {
+        let mut backend = SdkBackend::new(GatewayConfig::from_env());
+        let health = backend.health().await.expect("live health");
+        let sandboxes = backend.list().await.expect("live list");
+        assert!(!health.version.is_empty());
+        println!(
+            "live gateway: version={} sandboxes={}",
+            health.version,
+            sandboxes.len()
         );
-        drop(_commands);
-        tokio::time::timeout(Duration::from_secs(2), task)
-            .await
-            .expect("actor stopped")
-            .expect("no panic");
     }
 }

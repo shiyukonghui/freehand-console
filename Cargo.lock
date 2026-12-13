@@ -1670,6 +1670,7 @@ name = "fh-gateway"
 version = "0.1.0"
 dependencies = [
  "fh-core",
+ "futures",
  "openshell-sdk",
  "tokio",
 ]

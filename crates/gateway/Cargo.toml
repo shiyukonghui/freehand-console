@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 fh-core.workspace = true
 tokio.workspace = true
+futures = "0.3"
 openshell-sdk.workspace = true
 
 [dev-dependencies]
