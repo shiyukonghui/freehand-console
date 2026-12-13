@@ -418,16 +418,6 @@ async fn handle_task<B: GatewayBackend>(
         }
     };
     let (id, nonce) = fresh_id_nonce();
-    let request_id = fresh_request_id();
-    if let Err(reason) = ledger.reserve(&nonce, &id, &request.sandbox) {
-        let _ = events.send(Event::TaskFinished(TaskOutcome {
-            id,
-            status: "rejected".to_owned(),
-            summary: String::new(),
-            detail: reason.as_str().to_owned(),
-        }));
-        return;
-    }
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -445,10 +435,47 @@ async fn handle_task<B: GatewayBackend>(
             return;
         }
     };
+    execute_envelope(
+        events,
+        backend,
+        ledger,
+        &signer.public_key_hex(),
+        settings,
+        request.sandbox,
+        id,
+        nonce,
+        line,
+    )
+    .await;
+}
+
+/// Execute one already-issued envelope. The ledger reservation happens before
+/// any backend call, so a replay can never reach the workload.
+async fn execute_envelope<B: GatewayBackend>(
+    events: &Sender<Event>,
+    backend: &mut B,
+    ledger: &mut Ledger,
+    public_key_hex: &str,
+    settings: &TaskSettings,
+    sandbox: String,
+    id: String,
+    nonce: String,
+    line: String,
+) {
+    let request_id = fresh_request_id();
+    if let Err(reason) = ledger.reserve(&nonce, &id, &sandbox) {
+        let _ = events.send(Event::TaskFinished(TaskOutcome {
+            id,
+            status: "rejected".to_owned(),
+            summary: String::new(),
+            detail: reason,
+        }));
+        return;
+    }
     let session = settings.session.clone().unwrap_or_else(|| format!("sessions/{id}"));
     let _ = events.send(Event::TaskStarted { id: id.clone() });
     let run = match backend
-        .run_task(request.sandbox.clone(), session, signer.public_key_hex(), line, request_id.clone())
+        .run_task(sandbox, session, public_key_hex.to_owned(), line, request_id.clone())
         .await
     {
         Ok(value) => value,
@@ -602,6 +629,31 @@ mod tests {
         }
     }
 
+    struct CountingBackend {
+        inner: FakeBackend,
+        runs: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl GatewayBackend for CountingBackend {
+        fn health(&mut self) -> BoxFuture<'_, Result<HealthSnapshot, String>> { self.inner.health() }
+        fn list(&mut self) -> BoxFuture<'_, Result<Vec<SandboxInfo>, String>> { self.inner.list() }
+        fn create(&mut self, r: CreateSandboxRequest) -> BoxFuture<'_, Result<(), String>> { self.inner.create(r) }
+        fn delete(&mut self, n: String) -> BoxFuture<'_, Result<(), String>> { self.inner.delete(n) }
+        fn watch_logs(&mut self, n: String, e: Sender<Event>) -> BoxFuture<'_, Result<LogTask, String>> {
+            self.inner.watch_logs(n, e)
+        }
+        fn run_task(
+            &mut self,
+            sandbox: String,
+            session: String,
+            key: String,
+            line: String,
+            request_id: String,
+        ) -> BoxFuture<'_, Result<TaskRun, String>> {
+            self.runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.run_task(sandbox, session, key, line, request_id)
+        }
+    }
+
     /// Poll with yield_now so the actor task can run on a shared worker.
     async fn next(evt_rx: &Receiver<Event>) -> Event {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
@@ -743,6 +795,68 @@ mod tests {
         assert_ne!(first, second, "each attempt needs a fresh request_id");
         assert_eq!(rows[0].as_object().unwrap().len(), 3, "audit only stores id fields");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn replay_after_restart_is_rejected_without_executing_workload() {
+        use std::sync::atomic::Ordering;
+        const SEED: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+        let signer = TaskSigner::from_seed(SEED).unwrap();
+        let dir = std::env::temp_dir().join(format!("fh-gw-replay-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let runs = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut backend = CountingBackend { inner: FakeBackend, runs: runs.clone() };
+        let settings = TaskSettings {
+            seed_hex: SEED.to_owned(),
+            ledger_dir: dir.clone(),
+            binary: "/sandbox/freehand-mbt.exe".to_owned(),
+            session: Some("/sandbox/sessions/replay".to_owned()),
+        };
+        let id = "t_replay".to_owned();
+        let nonce = "a1".repeat(16);
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let envelope = signer.issue(id.clone(), ts, nonce.clone(), "do the thing".to_owned());
+        let line = envelope.to_line().unwrap();
+        let key = signer.public_key_hex();
+
+        {
+            let mut ledger = Ledger::open(dir.clone()).unwrap();
+            let (evt_tx, evt_rx) = mpsc::channel();
+            execute_envelope(
+                &evt_tx, &mut backend, &mut ledger, &key, &settings,
+                "sb1".to_owned(), id.clone(), nonce.clone(), line.clone(),
+            )
+            .await;
+            assert!(matches!(evt_rx.try_recv(), Ok(Event::TaskStarted { .. })));
+            match evt_rx.try_recv() {
+                Ok(Event::TaskFinished(outcome)) => assert_eq!(outcome.status, "done"),
+                other => panic!("expected done, got {other:?}"),
+            }
+        }
+        assert_eq!(runs.load(Ordering::SeqCst), 1, "first run must execute once");
+
+        // Simulate a scheduler restart: a brand-new ledger over the same dir.
+        {
+            let mut restarted = Ledger::open(dir.clone()).unwrap();
+            let (evt_tx, evt_rx) = mpsc::channel();
+            execute_envelope(
+                &evt_tx, &mut backend, &mut restarted, &key, &settings,
+                "sb1".to_owned(), id.clone(), nonce.clone(), line.clone(),
+            )
+            .await;
+            match evt_rx.try_recv() {
+                Ok(Event::TaskFinished(outcome)) => {
+                    assert_eq!(outcome.status, "rejected");
+                    assert_eq!(outcome.detail, "replayed_nonce");
+                }
+                other => panic!("expected replay rejection, got {other:?}"),
+            }
+            assert!(evt_rx.try_recv().is_err(), "rejection must not start a task");
+        }
+        assert_eq!(runs.load(Ordering::SeqCst), 1, "workload must not re-execute");
     }
 
     /// Real FHSP loop: sign a task, exec it in a live sandbox, cross-check.
