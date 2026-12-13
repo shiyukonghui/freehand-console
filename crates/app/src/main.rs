@@ -32,6 +32,8 @@ struct ConsoleApp {
     selected: Option<String>,
     logs_for: Option<String>,
     logs: Vec<String>,
+    task_for: Option<String>,
+    task_text: String,
     name: String,
     image: String,
     command: String,
@@ -53,6 +55,8 @@ impl ConsoleApp {
             selected: None,
             logs_for: None,
             logs: Vec::new(),
+            task_for: None,
+            task_text: String::new(),
             name: String::new(),
             image: "fmbprobe:latest".into(),
             command: "sleep infinity".into(),
@@ -145,6 +149,10 @@ impl ConsoleApp {
                                 self.logs_for = Some(sandbox.name.clone());
                                 self.gateway.post(Command::WatchLogs(sandbox.name.clone()));
                             }
+                            if ui.button("➤").on_hover_text("Run FHSP task").clicked() {
+                                self.task_for = Some(sandbox.name.clone());
+                                self.task_text.clear();
+                            }
                             if ui.button("✕").on_hover_text("Delete").clicked() {
                                 self.gateway.post(Command::DeleteSandbox(sandbox.name.clone()));
                             }
@@ -159,6 +167,31 @@ impl ConsoleApp {
         ui.label(egui::RichText::new(message).weak());
         ui.separator();
         ui.label("No items to display.");
+    }
+
+    fn task_window(&mut self, ctx: &egui::Context) {
+        let Some(name) = self.task_for.clone() else { return; };
+        let mut open = true;
+        egui::Window::new(format!("Run task: {name}"))
+            .open(&mut open)
+            .default_size([560.0, 320.0])
+            .show(ctx, |ui| {
+                ui.label("Task text (sent to the workload via exec stdin):");
+                ui.text_edit_multiline(&mut self.task_text);
+                if ui.button("➤  Run task").clicked() {
+                    if self.task_text.trim().is_empty() {
+                        self.error = Some("task text is empty".to_owned());
+                    } else {
+                        self.gateway.post(Command::SubmitTask(fh_core::TaskSubmit {
+                            text: self.task_text.clone(),
+                            sandbox: name.clone(),
+                        }));
+                        self.error = None;
+                        self.task_for = None;
+                    }
+                }
+            });
+        if !open { self.task_for = None; }
     }
 
     fn logs_window(&mut self, ctx: &egui::Context) {
@@ -212,7 +245,20 @@ impl eframe::App for ConsoleApp {
                     self.logs.push(format!("[{name} log ended] {reason}"));
                     if self.logs_for.as_deref() == Some(name.as_str()) { self.logs_for = None; }
                 }
-                Event::TaskStarted { .. } | Event::TaskFinished(_) | Event::Error(_) => {}
+                Event::TaskStarted { .. } => {}
+                Event::TaskFinished(outcome) => {
+                    if outcome.status == "done" {
+                        self.notice = Some(format!("task {} done: {}", outcome.id, outcome.summary));
+                        self.error = None;
+                    } else {
+                        self.error = Some(if outcome.detail.is_empty() {
+                            format!("task {}", outcome.status)
+                        } else {
+                            format!("task {}: {}", outcome.status, outcome.detail)
+                        });
+                    }
+                }
+                Event::Error(message) => self.error = Some(message),
             }
         });
         if changed { ctx.request_repaint(); }
@@ -244,6 +290,7 @@ impl eframe::App for ConsoleApp {
                     "OpenShell gateway exposes no volume list API; volumes are placeholders for now."),
             }
         });
+        self.task_window(ui.ctx());
         self.logs_window(ui.ctx());
     }
 }
