@@ -70,6 +70,10 @@ impl CreateSandboxRequest {
 pub struct TaskSettings {
     pub seed_hex: String,
     pub ledger_dir: std::path::PathBuf,
+    /// Workload binary path inside the sandbox.
+    pub binary: String,
+    /// Fixed session dir override; when None the scheduler uses sessions/<id>.
+    pub session: Option<String>,
 }
 
 impl TaskSettings {
@@ -79,6 +83,9 @@ impl TaskSettings {
             ledger_dir: std::env::var("FH_TASK_LEDGER")
                 .map(std::path::PathBuf::from)
                 .unwrap_or_else(|_| std::path::PathBuf::from("ledger")),
+            binary: std::env::var("FH_TASK_BINARY")
+                .unwrap_or_else(|_| "/sandbox/freehand-mbt.exe".to_owned()),
+            session: std::env::var("FH_TASK_SESSION").ok().filter(|s| !s.is_empty()),
         }
     }
 }

@@ -45,6 +45,7 @@ pub trait GatewayBackend: Send {
         &mut self,
         sandbox: String,
         session: String,
+        gateway_key: String,
         envelope_line: String,
     ) -> BoxFuture<'_, Result<TaskRun, String>>;
 }
@@ -58,13 +59,15 @@ pub struct HealthSnapshot {
 /// Connects lazily: all async work stays on the actor thread.
 pub struct SdkBackend {
     config: GatewayConfig,
+    binary: String,
     client: Option<OpenShellClient>,
 }
 
 impl SdkBackend {
-    pub fn new(config: GatewayConfig) -> Self {
+    pub fn new(config: GatewayConfig, binary: String) -> Self {
         Self {
             config,
+            binary,
             client: None,
         }
     }
@@ -195,14 +198,18 @@ impl GatewayBackend for SdkBackend {
         &mut self,
         sandbox: String,
         session: String,
+        gateway_key: String,
         envelope_line: String,
     ) -> BoxFuture<'_, Result<TaskRun, String>> {
         Box::pin(async move {
+            let binary = self.binary.clone();
             let client = self.client().await?;
             let args = vec![
-                "/sandbox/freehand-mbt".to_owned(),
+                binary,
                 "--session".to_owned(),
                 session.clone(),
+                "--gateway-key".to_owned(),
+                gateway_key,
             ];
             let options = ExecOptions {
                 workdir: Some(session.clone()),
@@ -269,7 +276,8 @@ impl GatewayHandle {
                 .enable_all()
                 .build()
                 .expect("build tokio runtime");
-            runtime.block_on(run_actor(SdkBackend::new(config), settings, cmd_rx, evt_tx));
+            let binary = settings.binary.clone();
+            runtime.block_on(run_actor(SdkBackend::new(config, binary), settings, cmd_rx, evt_tx));
         });
         Self {
             commands,
@@ -361,7 +369,7 @@ pub async fn run_actor<B: GatewayBackend>(
                 }
             }
             Command::SubmitTask(request) => {
-                handle_task(&events, &mut backend, signer.as_ref(), ledger.as_mut(), request).await;
+                handle_task(&events, &mut backend, signer.as_ref(), ledger.as_mut(), &settings, request).await;
             }
             Command::Shutdown => break,
         }
@@ -376,6 +384,7 @@ async fn handle_task<B: GatewayBackend>(
     backend: &mut B,
     signer: Option<&TaskSigner>,
     ledger: Option<&mut Ledger>,
+    settings: &TaskSettings,
     request: TaskSubmit,
 ) {
     let signer = match signer {
@@ -429,9 +438,9 @@ async fn handle_task<B: GatewayBackend>(
             return;
         }
     };
-    let session = format!("sessions/{id}");
+    let session = settings.session.clone().unwrap_or_else(|| format!("sessions/{id}"));
     let _ = events.send(Event::TaskStarted { id: id.clone() });
-    let run = match backend.run_task(request.sandbox.clone(), session, line).await {
+    let run = match backend.run_task(request.sandbox.clone(), session, signer.public_key_hex(), line).await {
         Ok(value) => value,
         Err(error) => {
             let _ = events.send(Event::TaskFinished(TaskOutcome {
@@ -563,6 +572,7 @@ mod tests {
             &mut self,
             _sandbox: String,
             _session: String,
+            _gateway_key: String,
             envelope_line: String,
         ) -> BoxFuture<'_, Result<TaskRun, String>> {
             Box::pin(async move {
@@ -603,6 +613,8 @@ mod tests {
         let settings = TaskSettings {
             seed_hex: "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f".to_owned(),
             ledger_dir: std::env::temp_dir().join(format!("fh-gw-test-{}", std::process::id())),
+            binary: "/sandbox/freehand-mbt.exe".to_owned(),
+            session: None,
         };
         let _ = std::fs::remove_dir_all(&settings.ledger_dir);
         let task = tokio::spawn(run_actor(FakeBackend, settings, cmd_rx, evt_tx));
@@ -641,6 +653,8 @@ mod tests {
         let settings = TaskSettings {
             seed_hex: "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f".to_owned(),
             ledger_dir: std::env::temp_dir().join(format!("fh-gw-task-test-{}", std::process::id())),
+            binary: "/sandbox/freehand-mbt.exe".to_owned(),
+            session: None,
         };
         let _ = std::fs::remove_dir_all(&settings.ledger_dir);
         let task = tokio::spawn(run_actor(FakeBackend, settings, cmd_rx, evt_tx));
@@ -662,12 +676,69 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(3), task).await.unwrap().unwrap();
     }
 
+    /// Real FHSP loop: sign a task, exec it in a live sandbox, cross-check.
+    /// Requires sandbox e2e1 with the rebuilt workload and a session at
+    /// /sandbox/sessions/e2erun; the model key lives only in the sandbox env.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires live gateway + e2e1 sandbox prepared with a model key"]
+    async fn sdk_backend_live_task_end_to_end() {
+        let seed = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+        let signer = fh_task::TaskSigner::from_seed(seed).unwrap();
+        let (id, nonce) = fresh_id_nonce();
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let envelope = signer.issue(
+            id.clone(),
+            ts,
+            nonce,
+            "Reply with the single word READY and nothing else.".to_owned(),
+        );
+        let line = envelope.to_line().unwrap();
+
+        let mut backend = SdkBackend::new(
+            GatewayConfig::from_env(),
+            "/sandbox/freehand-mbt.exe".to_owned(),
+        );
+        let run = backend
+            .run_task(
+                "e2e1".to_owned(),
+                "/sandbox/sessions/e2erun".to_owned(),
+                signer.public_key_hex(),
+                line,
+            )
+            .await
+            .expect("live task run");
+
+        println!("terminal={:?} exit={}", run.terminal_line, run.exit_code);
+        println!("result_head={:?}", run.result_head);
+        let record = TerminalRecord::parse(run.terminal_line.as_deref().expect("terminal line"))
+            .expect("terminal record");
+        let input = Crosscheck {
+            record: &record,
+            exit_code: run.exit_code,
+            result_head: &run.result_head,
+            meta: run.meta.as_ref(),
+            expected_id: &id,
+        };
+        crosscheck(&input).expect("four-way cross-check");
+        println!(
+            "E2E OK: id={id} status={} summary={}",
+            record.status.as_deref().unwrap_or("?"),
+            record.summary.as_deref().unwrap_or("")
+        );
+    }
+
     /// Full create/list/delete lifecycle against a live gateway.
     /// Cleanup runs before any assertion so a failed create cannot leak a sandbox.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "creates and deletes a sandbox on a live OpenShell gateway"]
     async fn sdk_backend_crud_lifecycle() {
-        let mut backend = SdkBackend::new(GatewayConfig::from_env());
+        let mut backend = SdkBackend::new(
+            GatewayConfig::from_env(),
+            "/sandbox/freehand-mbt.exe".to_owned(),
+        );
         let secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .expect("clock after epoch")
@@ -700,7 +771,10 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "requires a live OpenShell gateway at OPENSHELL_GATEWAY_ENDPOINT"]
     async fn sdk_backend_reads_live_gateway() {
-        let mut backend = SdkBackend::new(GatewayConfig::from_env());
+        let mut backend = SdkBackend::new(
+            GatewayConfig::from_env(),
+            "/sandbox/freehand-mbt.exe".to_owned(),
+        );
         let health = backend.health().await.expect("live health");
         let sandboxes = backend.list().await.expect("live list");
         assert!(!health.version.is_empty());

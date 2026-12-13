@@ -38,6 +38,19 @@ $env:OPENSHELL_GATEWAY_INSECURE='true'
 cargo test -p fh-gateway -- --ignored --nocapture
 ```
 
+## End-to-end verification
+
+With the workload input-side wired (stdin envelope + Gate accept) and a live
+sandbox, the opt-in test below signs a real task, runs it through ExecSandbox,
+and verifies the four-way cross-check (terminal record, exit code, result.md,
+meta.json):
+
+```powershell
+cargo test -p fh-gateway sdk_backend_live_task_end_to_end -- --ignored --nocapture
+```
+
+Verified result: status=done, summary=READY, exit=0.
+
 ## Configure
 
 | Env var | Default | Meaning |
@@ -46,6 +59,8 @@ cargo test -p fh-gateway -- --ignored --nocapture
 | `OPENSHELL_GATEWAY_INSECURE` | `true` | Skip TLS verification (dev only) |
 | `FH_TASK_SEED` | (empty) | 32-byte hex Ed25519 seed; tasks are disabled when empty |
 | `FH_TASK_LEDGER` | `ledger` | Directory for the append-only nonce/id ledger |
+| `FH_TASK_BINARY` | `/sandbox/freehand-mbt.exe` | Workload binary path in the sandbox |
+| `FH_TASK_SESSION` | (empty) | Fixed session dir; empty uses `sessions/<id>` |
 
 The signing seed never enters a container. The workload verifies with the
 pinned public key; derive it from the seed when provisioning `freehand-mbt`.
