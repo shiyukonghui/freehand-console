@@ -1,0 +1,15 @@
+[package]
+name = "fh-console"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "fh-console"
+path = "src/main.rs"
+
+[dependencies]
+fh-core.workspace = true
+fh-gateway.workspace = true
+eframe.workspace = true
