@@ -1,5 +1,5 @@
 use eframe::egui;
-use fh_core::{Command, CreateSandboxRequest, Event, GatewayConfig, SandboxInfo};
+use fh_core::{Command, CreateSandboxRequest, Event, GatewayConfig, SandboxInfo, TaskSettings};
 use fh_gateway::GatewayHandle;
 
 fn main() -> eframe::Result {
@@ -30,6 +30,9 @@ struct ConsoleApp {
     name: String,
     image: String,
     command: String,
+    task_text: String,
+    running: Option<String>,
+    result: Option<fh_core::TaskOutcome>,
 }
 
 impl ConsoleApp {
@@ -37,7 +40,7 @@ impl ConsoleApp {
         let config = GatewayConfig::from_env();
         let endpoint = config.endpoint.clone();
         Self {
-            gateway: GatewayHandle::start(config),
+            gateway: GatewayHandle::start(config, TaskSettings::from_env()),
             endpoint,
             version: None,
             status: None,
@@ -50,6 +53,9 @@ impl ConsoleApp {
             name: String::new(),
             image: "fmbprobe:latest".into(),
             command: "sleep infinity".into(),
+            task_text: String::new(),
+            running: None,
+            result: None,
         }
     }
 }
@@ -88,6 +94,22 @@ impl eframe::App for ConsoleApp {
                     if self.watching.as_deref() == Some(name.as_str()) {
                         self.watching = None;
                     }
+                }
+                Event::TaskStarted { id } => {
+                    self.running = Some(id);
+                    self.result = None;
+                    self.error = None;
+                }
+                Event::TaskFinished(outcome) => {
+                    self.running = None;
+                    if outcome.status == "error" || outcome.status == "rejected" {
+                        self.error = Some(if outcome.detail.is_empty() {
+                            outcome.status.clone()
+                        } else {
+                            format!("{}: {}", outcome.status, outcome.detail)
+                        });
+                    }
+                    self.result = Some(outcome);
                 }
                 Event::Error(message) => self.error = Some(message),
             }
@@ -179,6 +201,39 @@ impl eframe::App for ConsoleApp {
             }
             if let Some(error) = &self.error {
                 ui.label(egui::RichText::new(error).color(egui::Color32::RED));
+            }
+            ui.separator();
+            ui.heading("Task (FHSP v1)");
+            ui.label("Task text (sent to the workload via exec stdin):");
+            ui.text_edit_multiline(&mut self.task_text);
+            ui.horizontal(|ui| {
+                let enabled = self.running.is_none();
+                if ui.add_enabled(enabled, egui::Button::new("Run task")).clicked() {
+                    let sandbox = self.selected.clone().unwrap_or_default();
+                    if sandbox.is_empty() {
+                        self.error = Some("select a sandbox first".to_owned());
+                    } else if self.task_text.trim().is_empty() {
+                        self.error = Some("task text is empty".to_owned());
+                    } else {
+                        self.gateway.post(Command::SubmitTask(fh_core::TaskSubmit {
+                            text: self.task_text.clone(),
+                            sandbox,
+                        }));
+                        self.error = None;
+                        self.result = None;
+                    }
+                }
+                if let Some(id) = &self.running {
+                    ui.label(format!("running: {id}"));
+                }
+            });
+            if let Some(result) = &self.result {
+                ui.label(format!(
+                    "result: {} | id={} | {}",
+                    result.status,
+                    result.id,
+                    if result.detail.is_empty() { &result.summary } else { &result.detail }
+                ));
             }
             ui.separator();
             ui.heading(match &self.watching {

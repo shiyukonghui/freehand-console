@@ -5,6 +5,8 @@ Rust + egui desktop console for the FreeHand task scheduler.
 ## Layout
 
 - `crates/core` — shared types: gateway config, sandbox rows, UI commands, actor events. No IO.
+- `crates/task` — FHSP v1: envelope signing, append-only ledger, terminal
+  record parsing, four-way cross-check. Pure, fully offline-tested.
 - `crates/gateway` — tokio actor owning one `OpenShellClient`, behind a
   `GatewayBackend` trait so the loop is testable offline.
 - `crates/app` — eframe UI. The UI thread never runs async code.
@@ -12,6 +14,7 @@ Rust + egui desktop console for the FreeHand task scheduler.
 ## Features
 
 - Gateway health/version display
+- FHSP v1 task loop: Ed25519-signed envelope, persistent ledger, four-way cross-check
 - Sandbox list with phase and workspace
 - Create sandbox (name, image, command)
 - Delete sandbox
@@ -41,9 +44,22 @@ cargo test -p fh-gateway -- --ignored --nocapture
 |---|---|---|
 | `OPENSHELL_GATEWAY_ENDPOINT` | `https://127.0.0.1:17670` | Gateway gRPC URL |
 | `OPENSHELL_GATEWAY_INSECURE` | `true` | Skip TLS verification (dev only) |
+| `FH_TASK_SEED` | (empty) | 32-byte hex Ed25519 seed; tasks are disabled when empty |
+| `FH_TASK_LEDGER` | `ledger` | Directory for the append-only nonce/id ledger |
+
+The signing seed never enters a container. The workload verifies with the
+pinned public key; derive it from the seed when provisioning `freehand-mbt`.
+
+## Signing compatibility
+
+`fh-task` pins the RFC 8032 test vector and uses the exact MoonBit signature
+domain `id|ts|nonce|text`, so signatures produced here verify with
+`communicator.mbt`'s `Gate.accept`.
 
 No credentials are read or stored. Errors are shown as text; no secret is logged.
 
 ## Scope
 
-M1 complete: health + sandbox CRUD + live logs. The FHSP task loop is M2.
+M2 complete (scheduler side): health + sandbox CRUD + live logs + signed task
+loop with cross-check. The workload must read the envelope from stdin and call
+`Gate.accept` for an end-to-end run.

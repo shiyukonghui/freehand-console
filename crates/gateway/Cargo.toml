@@ -7,6 +7,8 @@ license.workspace = true
 
 [dependencies]
 fh-core.workspace = true
+fh-task.workspace = true
+serde_json.workspace = true
 tokio.workspace = true
 futures = "0.3"
 openshell-sdk.workspace = true

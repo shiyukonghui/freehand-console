@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/core", "crates/gateway", "crates/app"]
+members = ["crates/core", "crates/task", "crates/gateway", "crates/app"]
 
 [workspace.package]
 version = "0.1.0"
@@ -9,7 +9,13 @@ rust-version = "1.95"
 license = "MIT"
 
 [workspace.dependencies]
+ed25519-dalek = "3"
+hex = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+getrandom = "0.4"
 fh-core = { path = "crates/core" }
+fh-task = { path = "crates/task" }
 fh-gateway = { path = "crates/gateway" }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "time", "macros"] }
 eframe = "0.38"

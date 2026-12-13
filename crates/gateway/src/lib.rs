@@ -1,6 +1,7 @@
 //! Tokio actor owning the single OpenShell client. The UI never touches async.
 
-use fh_core::{Command, CreateSandboxRequest, Event, GatewayConfig, SandboxInfo};
+use fh_core::{Command, CreateSandboxRequest, Event, GatewayConfig, SandboxInfo, TaskOutcome, TaskSettings, TaskSubmit};
+use fh_task::{crosscheck, fresh_id_nonce, Crosscheck, Ledger, TaskSigner, TerminalRecord};
 use futures::StreamExt;
 use openshell_sdk::{
     ClientConfig, DeleteOptions, ListOptions, OpenShellClient, SandboxSpec, WatchEvent, WatchOptions,
@@ -8,12 +9,22 @@ use openshell_sdk::{
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::Duration;
+use openshell_sdk::ExecOptions;
 use std::thread::JoinHandle as ThreadHandle;
 use tokio::task::JoinHandle as TaskHandle;
 type ActorThread = ThreadHandle<()>;
 type LogTask = TaskHandle<()>;
 
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Raw exec/result artifacts for one task run, before cross-check.
+pub struct TaskRun {
+    pub exit_code: i32,
+    pub terminal_line: Option<String>,
+    pub result_head: String,
+    pub meta: Option<serde_json::Value>,
+}
 
 /// The async capabilities the actor needs. A trait so the loop is testable
 /// without a gateway, a network, or a model API.
@@ -28,6 +39,14 @@ pub trait GatewayBackend: Send {
         name: String,
         events: Sender<Event>,
     ) -> BoxFuture<'_, Result<LogTask, String>>;
+    /// Run one FHSP task: exec with the envelope on stdin, then read the two
+    /// cross-check artifacts. The workload output stays data, never commands.
+    fn run_task(
+        &mut self,
+        sandbox: String,
+        session: String,
+        envelope_line: String,
+    ) -> BoxFuture<'_, Result<TaskRun, String>>;
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -172,6 +191,66 @@ impl GatewayBackend for SdkBackend {
             }))
         })
     }
+    fn run_task(
+        &mut self,
+        sandbox: String,
+        session: String,
+        envelope_line: String,
+    ) -> BoxFuture<'_, Result<TaskRun, String>> {
+        Box::pin(async move {
+            let client = self.client().await?;
+            let args = vec![
+                "/sandbox/freehand-mbt".to_owned(),
+                "--session".to_owned(),
+                session.clone(),
+            ];
+            let options = ExecOptions {
+                workdir: Some(session.clone()),
+                stdin: Some(format!("{envelope_line}\n").into_bytes()),
+                no_login_shell: true,
+                timeout: Some(Duration::from_secs(600)),
+                ..Default::default()
+            };
+            let run = client
+                .exec(&sandbox, &args, options)
+                .await
+                .map_err(|e| format!("task exec failed: {e}"))?;
+            let stdout = String::from_utf8_lossy(&run.stdout);
+            let terminal_line = stdout.lines().next().map(str::to_owned);
+            let result_head = read_first_line(client, &sandbox, &format!("{session}/log/result.md")).await?;
+            let meta_body = read_first_line(client, &sandbox, &format!("{session}/.state/meta.json")).await?;
+            let meta = if meta_body.is_empty() {
+                None
+            } else {
+                Some(serde_json::from_str(&meta_body).map_err(|e| format!("bad meta.json: {e}"))?)
+            };
+            Ok(TaskRun {
+                exit_code: run.exit_code,
+                terminal_line,
+                result_head,
+                meta,
+            })
+        })
+    }
+}
+
+async fn read_first_line(
+    client: &OpenShellClient,
+    sandbox: &str,
+    path: &str,
+) -> Result<String, String> {
+    let args = vec!["cat".to_owned(), path.to_owned()];
+    let options = ExecOptions {
+        no_login_shell: true,
+        timeout: Some(Duration::from_secs(30)),
+        ..Default::default()
+    };
+    let result = client
+        .exec(sandbox, &args, options)
+        .await
+        .map_err(|e| format!("read {path}: {e}"))?;
+    let body = String::from_utf8_lossy(&result.stdout);
+    Ok(body.lines().next().unwrap_or("").to_owned())
 }
 
 /// Handle held by the UI. Dropping it stops the actor thread.
@@ -182,7 +261,7 @@ pub struct GatewayHandle {
 }
 
 impl GatewayHandle {
-    pub fn start(config: GatewayConfig) -> Self {
+    pub fn start(config: GatewayConfig, settings: TaskSettings) -> Self {
         let (commands, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         let (evt_tx, events) = mpsc::channel();
         let thread = std::thread::spawn(move || {
@@ -190,7 +269,7 @@ impl GatewayHandle {
                 .enable_all()
                 .build()
                 .expect("build tokio runtime");
-            runtime.block_on(run_actor(SdkBackend::new(config), cmd_rx, evt_tx));
+            runtime.block_on(run_actor(SdkBackend::new(config), settings, cmd_rx, evt_tx));
         });
         Self {
             commands,
@@ -230,12 +309,15 @@ impl Drop for GatewayHandle {
 
 pub async fn run_actor<B: GatewayBackend>(
     mut backend: B,
+    settings: TaskSettings,
     mut commands: tokio::sync::mpsc::UnboundedReceiver<Command>,
     events: Sender<Event>,
 ) {
     emit_health(&events, &mut backend).await;
     refresh_list(&events, &mut backend).await;
     let mut log_task: Option<LogTask> = None;
+    let signer = TaskSigner::from_seed(&settings.seed_hex).ok();
+    let mut ledger = Ledger::open(settings.ledger_dir.clone()).ok();
 
     while let Some(command) = commands.recv().await {
         match command {
@@ -278,12 +360,132 @@ pub async fn run_actor<B: GatewayBackend>(
                     task.abort();
                 }
             }
+            Command::SubmitTask(request) => {
+                handle_task(&events, &mut backend, signer.as_ref(), ledger.as_mut(), request).await;
+            }
             Command::Shutdown => break,
         }
     }
     if let Some(task) = log_task {
         task.abort();
     }
+}
+
+async fn handle_task<B: GatewayBackend>(
+    events: &Sender<Event>,
+    backend: &mut B,
+    signer: Option<&TaskSigner>,
+    ledger: Option<&mut Ledger>,
+    request: TaskSubmit,
+) {
+    let signer = match signer {
+        Some(value) => value,
+        None => {
+            let _ = events.send(Event::TaskFinished(TaskOutcome {
+                id: String::new(),
+                status: "error".to_owned(),
+                summary: String::new(),
+                detail: "task signing seed is not configured (FH_TASK_SEED)".to_owned(),
+            }));
+            return;
+        }
+    };
+    let ledger = match ledger {
+        Some(value) => value,
+        None => {
+            let _ = events.send(Event::TaskFinished(TaskOutcome {
+                id: String::new(),
+                status: "error".to_owned(),
+                summary: String::new(),
+                detail: "ledger could not be opened".to_owned(),
+            }));
+            return;
+        }
+    };
+    let (id, nonce) = fresh_id_nonce();
+    if let Err(reason) = ledger.check(&nonce, &id) {
+        let _ = events.send(Event::TaskFinished(TaskOutcome {
+            id,
+            status: "rejected".to_owned(),
+            summary: String::new(),
+            detail: reason.as_str().to_owned(),
+        }));
+        return;
+    }
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64;
+    let envelope = signer.issue(id.clone(), ts, nonce.clone(), request.text);
+    let line = match envelope.to_line() {
+        Ok(value) => value,
+        Err(error) => {
+            let _ = events.send(Event::TaskFinished(TaskOutcome {
+                id,
+                status: "error".to_owned(),
+                summary: String::new(),
+                detail: format!("envelope: {error}"),
+            }));
+            return;
+        }
+    };
+    let session = format!("sessions/{id}");
+    let _ = events.send(Event::TaskStarted { id: id.clone() });
+    let run = match backend.run_task(request.sandbox.clone(), session, line).await {
+        Ok(value) => value,
+        Err(error) => {
+            let _ = events.send(Event::TaskFinished(TaskOutcome {
+                id,
+                status: "error".to_owned(),
+                summary: String::new(),
+                detail: error,
+            }));
+            return;
+        }
+    };
+    let parsed = run.terminal_line.as_deref().and_then(|line| TerminalRecord::parse(line).ok());
+    let outcome = match parsed {
+        None => TaskOutcome {
+            id: id.clone(),
+            status: "error".to_owned(),
+            summary: String::new(),
+            detail: "no_terminal_record".to_owned(),
+        },
+        Some(record) if record.kind == "rejected" => TaskOutcome {
+            id: id.clone(),
+            status: "rejected".to_owned(),
+            summary: String::new(),
+            detail: record.reason.unwrap_or_default(),
+        },
+        Some(record) => {
+            let input = Crosscheck {
+                record: &record,
+                exit_code: run.exit_code,
+                result_head: &run.result_head,
+                meta: run.meta.as_ref(),
+                expected_id: &id,
+            };
+            match crosscheck(&input) {
+                Ok(()) => TaskOutcome {
+                    id: id.clone(),
+                    status: record.status.unwrap_or_default(),
+                    summary: record.summary.unwrap_or_default(),
+                    detail: String::new(),
+                },
+                Err(error) => TaskOutcome {
+                    id: id.clone(),
+                    status: "error".to_owned(),
+                    summary: record.summary.unwrap_or_default(),
+                    detail: format!("inconsistent_record: {error}"),
+                },
+            }
+        }
+    };
+    let _ = ledger.exec_audit("manual", &id, run.exit_code);
+    if outcome.status == "done" || outcome.status == "error" || outcome.status == "rejected" {
+        let _ = ledger.record(&nonce, &id, &request.sandbox);
+    }
+    let _ = events.send(Event::TaskFinished(outcome));
 }
 
 async fn emit_health<B: GatewayBackend>(events: &Sender<Event>, backend: &mut B) {
@@ -357,6 +559,29 @@ mod tests {
                 }))
             })
         }
+        fn run_task(
+            &mut self,
+            _sandbox: String,
+            _session: String,
+            envelope_line: String,
+        ) -> BoxFuture<'_, Result<TaskRun, String>> {
+            Box::pin(async move {
+                let id = serde_json::from_str::<serde_json::Value>(&envelope_line)
+                    .ok()
+                    .and_then(|value| value.get("id").and_then(|id| id.as_str()).map(str::to_owned))
+                    .unwrap_or_default();
+                let record = serde_json::json!({
+                    "v": 1, "kind": "result", "id": id,
+                    "status": "done", "summary": "ok", "meta": {"status": "done"},
+                });
+                Ok(TaskRun {
+                    exit_code: 0,
+                    terminal_line: Some(record.to_string()),
+                    result_head: "# done".to_owned(),
+                    meta: Some(serde_json::json!({"status":"done"})),
+                })
+            })
+        }
     }
 
     /// Poll with yield_now so the actor task can run on a shared worker.
@@ -375,7 +600,12 @@ mod tests {
     async fn actor_handles_crud_and_log_stream() {
         let (commands, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         let (evt_tx, evt_rx) = mpsc::channel();
-        let task = tokio::spawn(run_actor(FakeBackend, cmd_rx, evt_tx));
+        let settings = TaskSettings {
+            seed_hex: "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f".to_owned(),
+            ledger_dir: std::env::temp_dir().join(format!("fh-gw-test-{}", std::process::id())),
+        };
+        let _ = std::fs::remove_dir_all(&settings.ledger_dir);
+        let task = tokio::spawn(run_actor(FakeBackend, settings, cmd_rx, evt_tx));
 
         assert!(matches!(next(&evt_rx).await, Event::Health { .. }));
         assert!(matches!(next(&evt_rx).await, Event::Sandboxes(v) if v.len() == 1));
@@ -402,6 +632,34 @@ mod tests {
             .await
             .expect("actor stopped")
             .expect("no panic");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn actor_runs_task_with_crosscheck() {
+        let (commands, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (evt_tx, evt_rx) = mpsc::channel();
+        let settings = TaskSettings {
+            seed_hex: "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f".to_owned(),
+            ledger_dir: std::env::temp_dir().join(format!("fh-gw-task-test-{}", std::process::id())),
+        };
+        let _ = std::fs::remove_dir_all(&settings.ledger_dir);
+        let task = tokio::spawn(run_actor(FakeBackend, settings, cmd_rx, evt_tx));
+
+        assert!(matches!(next(&evt_rx).await, Event::Health { .. }));
+        assert!(matches!(next(&evt_rx).await, Event::Sandboxes(_)));
+        commands.send(Command::SubmitTask(TaskSubmit {
+            text: "do the thing".into(),
+            sandbox: "sb1".into(),
+        })).unwrap();
+        assert!(matches!(next(&evt_rx).await, Event::TaskStarted { .. }));
+        let outcome = match next(&evt_rx).await {
+            Event::TaskFinished(outcome) => outcome,
+            other => panic!("expected TaskFinished, got {other:?}"),
+        };
+        assert_eq!(outcome.status, "done", "detail={}", outcome.detail);
+
+        commands.send(Command::Shutdown).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), task).await.unwrap().unwrap();
     }
 
     /// Full create/list/delete lifecycle against a live gateway.

@@ -65,6 +65,40 @@ impl CreateSandboxRequest {
     }
 }
 
+/// Signing seed and ledger location for the scheduler side of FHSP v1.
+#[derive(Clone, Debug)]
+pub struct TaskSettings {
+    pub seed_hex: String,
+    pub ledger_dir: std::path::PathBuf,
+}
+
+impl TaskSettings {
+    pub fn from_env() -> Self {
+        Self {
+            seed_hex: std::env::var("FH_TASK_SEED").unwrap_or_default(),
+            ledger_dir: std::env::var("FH_TASK_LEDGER")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|_| std::path::PathBuf::from("ledger")),
+        }
+    }
+}
+
+/// User input for one FHSP task.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskSubmit {
+    pub text: String,
+    pub sandbox: String,
+}
+
+/// Verdict of a task run, after the four-way cross-check (FHSP v1 section 5).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskOutcome {
+    pub id: String,
+    pub status: String,
+    pub summary: String,
+    pub detail: String,
+}
+
 /// UI -> actor. Each command produces at least one event.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
@@ -74,6 +108,7 @@ pub enum Command {
     DeleteSandbox(String),
     WatchLogs(String),
     StopLogs,
+    SubmitTask(TaskSubmit),
     Shutdown,
 }
 
@@ -85,6 +120,8 @@ pub enum Event {
     Notice(String),
     Log { name: String, level: String, message: String },
     LogEnded { name: String, reason: String },
+    TaskStarted { id: String },
+    TaskFinished(TaskOutcome),
     Error(String),
 }
 
@@ -107,6 +144,12 @@ mod tests {
         let c = GatewayConfig::from_values("https://gw:1", false);
         assert_eq!(c.endpoint, "https://gw:1");
         assert!(!c.insecure_skip_verify);
+    }
+
+    #[test]
+    fn task_settings_default_ledger() {
+        let s = TaskSettings::from_env();
+        assert_eq!(s.ledger_dir, std::path::PathBuf::from("ledger"));
     }
 
     #[test]
