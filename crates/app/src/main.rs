@@ -80,18 +80,6 @@ impl ConsoleApp {
     }
 
     fn nav_panel(&mut self, ui: &mut egui::Ui) {
-        ui.heading("FreeHand Console");
-        ui.label(format!("Gateway: {}", self.endpoint));
-        ui.horizontal(|ui| {
-            ui.label("Version:");
-            match &self.version {
-                Some(version) => {
-                    ui.monospace(version);
-                    if let Some(status) = &self.status { ui.label(format!("({status})")); }
-                }
-                None => { ui.label("connecting..."); }
-            }
-        });
         if let Some(notice) = &self.notice {
             ui.label(egui::RichText::new(notice).color(egui::Color32::GREEN));
         }
@@ -143,7 +131,7 @@ impl ConsoleApp {
         ui.heading("Containers");
         let sandboxes = self.sandboxes.clone();
         let selected = self.selected.clone();
-        egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+        egui::ScrollArea::vertical().show(ui, |ui| {
             egui::Grid::new("containers").num_columns(4).striped(true).show(ui, |ui| {
                 ui.strong("Name");
                 ui.strong("Phase");
@@ -277,6 +265,21 @@ impl eframe::App for ConsoleApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        egui::Panel::top("top_bar").show(ui, |ui| {
+            ui.heading("FreeHand Console");
+        });
+        egui::Panel::bottom("status_bar").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(format!("Gateway: {}", self.endpoint)).small());
+                ui.separator();
+                let version = match (&self.version, &self.status) {
+                    (Some(version), Some(status)) => format!("Version: {version} ({status})"),
+                    (Some(version), None) => format!("Version: {version}"),
+                    _ => "Version: connecting...".to_owned(),
+                };
+                ui.label(egui::RichText::new(version).small());
+            });
+        });
         egui::Panel::left("nav").default_size(220.0).show(ui, |ui| self.nav_panel(ui));
         egui::CentralPanel::default().show(ui, |ui| {
             match self.view {
