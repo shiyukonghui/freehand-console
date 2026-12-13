@@ -1,5 +1,5 @@
 use eframe::egui;
-use fh_core::{Command, CreateSandboxRequest, Event, GatewayConfig, SandboxInfo, TaskSettings};
+use fh_core::{Command, Event, GatewayConfig, SandboxInfo, TaskSettings};
 use fh_gateway::GatewayHandle;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -34,9 +34,6 @@ struct ConsoleApp {
     logs: Vec<String>,
     task_for: Option<String>,
     task_text: String,
-    name: String,
-    image: String,
-    command: String,
 }
 
 impl ConsoleApp {
@@ -57,9 +54,6 @@ impl ConsoleApp {
             logs: Vec::new(),
             task_for: None,
             task_text: String::new(),
-            name: String::new(),
-            image: "fmbprobe:latest".into(),
-            command: "sleep infinity".into(),
         }
     }
 
@@ -86,22 +80,6 @@ impl ConsoleApp {
         if ui.button("⟳  Refresh").clicked() {
             self.gateway.post(Command::RefreshHealth);
             self.gateway.post(Command::ListSandboxes);
-        }
-        ui.separator();
-        ui.label(egui::RichText::new("CREATE SANDBOX").weak().small());
-        ui.label("Name");
-        ui.text_edit_singleline(&mut self.name);
-        ui.label("Image");
-        ui.text_edit_singleline(&mut self.image);
-        ui.label("Command");
-        ui.text_edit_singleline(&mut self.command);
-        if ui.button("＋  Create").clicked() {
-            self.gateway.post(Command::CreateSandbox(CreateSandboxRequest {
-                name: self.name.clone(),
-                image: self.image.clone(),
-                command: self.command.clone(),
-            }));
-            self.name.clear();
         }
     }
 
@@ -265,9 +243,6 @@ impl eframe::App for ConsoleApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        egui::Panel::top("top_bar").show(ui, |ui| {
-            ui.heading("FreeHand Console");
-        });
         egui::Panel::bottom("status_bar").show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(format!("Gateway: {}", self.endpoint)).small());
