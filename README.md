@@ -38,6 +38,17 @@ $env:OPENSHELL_GATEWAY_INSECURE='true'
 cargo test -p fh-gateway -- --ignored --nocapture
 ```
 
+## Ledger (M3)
+
+The scheduler ledger is the authoritative replay/duplicate defence:
+
+- `seen.jsonl` and `done.jsonl` rows carry a millisecond `ts`.
+- Expired nonces (older than the 120 s freshness window) are dropped on open
+  and compacted away; `done.jsonl` is permanent.
+- `Ledger::reserve` holds an exclusive lock across re-read, check and append,
+  so two scheduler processes cannot both accept the same nonce or task id.
+- `exec.jsonl` records one audit row per run.
+
 ## End-to-end verification
 
 With the workload input-side wired (stdin envelope + Gate accept) and a live
@@ -75,6 +86,6 @@ No credentials are read or stored. Errors are shown as text; no secret is logged
 
 ## Scope
 
-M2 complete (scheduler side): health + sandbox CRUD + live logs + signed task
-loop with cross-check. The workload must read the envelope from stdin and call
-`Gate.accept` for an end-to-end run.
+M3 complete: health + sandbox CRUD + live logs + signed task loop with
+cross-check + persistent, TTL-aware, cross-process-safe ledger. The workload
+must read the envelope from stdin and call `Gate.accept` for an end-to-end run.

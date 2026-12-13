@@ -5,11 +5,19 @@ use ed25519_dalek::{Signer, SigningKey, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::path::PathBuf;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const VERSION: u32 = 1;
 pub const DEFAULT_WINDOW_MS: i64 = 120_000;
+const LOCK_FILE: &str = ".lock";
+const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+const LOCK_STALE_MS: i64 = 30_000;
+
+fn now_ms() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as i64
+}
 
 /// Stable refusal codes from FHSP v1 section 9.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -93,44 +101,167 @@ pub fn fresh_id_nonce() -> (String, String) {
     (format!("t_{}", hex::encode(id_bytes)), hex::encode(nonce_bytes))
 }
 
+/// Fresh UUIDv4 request id for one exec attempt (FHSP v1 section 1).
+pub fn fresh_request_id() -> String {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).expect("CSPRNG available");
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let h = hex::encode(bytes);
+    format!(
+        "{}-{}-{}-{}-{}",
+        &h[0..8],
+        &h[8..12],
+        &h[12..16],
+        &h[16..20],
+        &h[20..32]
+    )
+}
+
 /// Append-only persistent ledger: authoritative replay/duplicate defence.
 #[derive(Debug)]
-pub struct Ledger { dir: PathBuf, seen: HashSet<String>, done: HashSet<String> }
+pub struct Ledger {
+    dir: PathBuf,
+    window_ms: i64,
+    seen: HashSet<String>,
+    done: HashSet<String>,
+}
+
+/// Cross-process mutual exclusion for check-then-record. An exclusive
+/// create of the lock file is atomic on local filesystems; a stale lock is
+/// reclaimed so a crashed process cannot block the ledger forever.
+struct LedgerLock { path: PathBuf }
+
+impl LedgerLock {
+    fn acquire(dir: &PathBuf) -> Result<Self, String> {
+        let path = dir.join(LOCK_FILE);
+        let deadline = Instant::now() + LOCK_TIMEOUT;
+        loop {
+            match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(mut file) => {
+                    let _ = writeln!(file, "{}", now_ms());
+                    let _ = file.sync_all();
+                    return Ok(Self { path });
+                }
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                    let stale = fs::read_to_string(&path)
+                        .ok()
+                        .and_then(|body| body.trim().parse::<i64>().ok())
+                        .is_some_and(|stamp| stamp > 0 && now_ms() - stamp > LOCK_STALE_MS);
+                    if stale {
+                        let _ = fs::remove_file(&path);
+                        continue;
+                    }
+                    if Instant::now() >= deadline {
+                        return Err("ledger lock timeout".to_owned());
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => return Err(format!("ledger lock: {error}")),
+            }
+        }
+    }
+}
+
+impl Drop for LedgerLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
 
 impl Ledger {
     pub fn open(dir: PathBuf) -> Result<Self, String> {
+        Self::open_with_window(dir, DEFAULT_WINDOW_MS)
+    }
+
+    pub fn open_with_window(dir: PathBuf, window_ms: i64) -> Result<Self, String> {
         fs::create_dir_all(&dir).map_err(|e| format!("ledger dir: {e}"))?;
+        let mut ledger = Self { dir, window_ms, seen: HashSet::new(), done: HashSet::new() };
+        ledger.reload()?;
+        ledger.compact()?;
+        Ok(ledger)
+    }
+
+    /// Re-read both logs. Called under the lock so another process's writes
+    /// become visible before a replay check.
+    fn reload(&mut self) -> Result<(), String> {
         let mut seen = HashSet::new();
         let mut done = HashSet::new();
-        for (name, target) in [("seen.jsonl", &mut seen), ("done.jsonl", &mut done)] {
-            let path = dir.join(name);
-            if !path.exists() { continue; }
-            let body = fs::read_to_string(&path).map_err(|e| format!("read {name}: {e}"))?;
-            for line in body.lines().filter(|line| !line.trim().is_empty()) {
-                #[derive(Deserialize)] struct Row { key: String }
-                let row: Row = serde_json::from_str(line).map_err(|e| format!("parse {name}: {e}"))?;
-                target.insert(row.key);
+        let now = now_ms();
+        for line in read_lines(&self.dir.join("seen.jsonl"))? {
+            let row: SeenRow = serde_json::from_str(&line).map_err(|e| format!("parse seen.jsonl: {e}"))?;
+            if row.ts == 0 || now - row.ts <= self.window_ms {
+                seen.insert(row.key);
             }
         }
-        Ok(Self { dir, seen, done })
+        for line in read_lines(&self.dir.join("done.jsonl"))? {
+            let row: DoneRow = serde_json::from_str(&line).map_err(|e| format!("parse done.jsonl: {e}"))?;
+            done.insert(row.key);
+        }
+        self.seen = seen;
+        self.done = done;
+        Ok(())
     }
+
+    /// Rewrite seen.jsonl without expired nonces. done.jsonl is permanent and
+    /// never compacted. The rewrite is the periodic checkpoint of section 10.
+    fn compact(&mut self) -> Result<(), String> {
+        let now = now_ms();
+        let path = self.dir.join("seen.jsonl");
+        let live: Vec<SeenRow> = read_lines(&path)?
+            .into_iter()
+            .filter_map(|line| serde_json::from_str::<SeenRow>(&line).ok())
+            .filter(|row| row.ts == 0 || now - row.ts <= self.window_ms)
+            .collect();
+        if live.len() == read_lines(&path)?.len() {
+            return Ok(());
+        }
+        let body = live
+            .iter()
+            .map(|row| serde_json::to_string(row).expect("serialize seen row"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(&path, if body.is_empty() { String::new() } else { body + "\n" })
+            .map_err(|e| format!("compact seen.jsonl: {e}"))
+    }
+
     pub fn check(&self, nonce: &str, id: &str) -> Result<(), Reject> {
         if self.seen.contains(nonce) { return Err(Reject::ReplayedNonce); }
         if self.done.contains(id) { return Err(Reject::DuplicateTask); }
         Ok(())
     }
-    pub fn record(&mut self, nonce: &str, id: &str, sandbox: &str) -> Result<(), String> {
-        append(&self.dir.join("seen.jsonl"), &SeenRow { key: nonce.to_owned() })?;
-        append(&self.dir.join("done.jsonl"), &DoneRow { key: id.to_owned(), sandbox: sandbox.to_owned() })?;
+
+    /// Atomically reserve a nonce and id before any work starts. Holds a
+    /// cross-process lock across the re-read, check and append, so two
+    /// schedulers cannot both accept the same task.
+    pub fn reserve(&mut self, nonce: &str, id: &str, sandbox: &str) -> Result<(), String> {
+        let _lock = LedgerLock::acquire(&self.dir)?;
+        self.reload()?;
+        match self.check(nonce, id) {
+            Ok(()) => {}
+            Err(reason) => return Err(reason.as_str().to_owned()),
+        }
+        let ts = now_ms();
+        append(&self.dir.join("seen.jsonl"), &SeenRow { key: nonce.to_owned(), ts })?;
+        append(&self.dir.join("done.jsonl"), &DoneRow {
+            key: id.to_owned(), sandbox: sandbox.to_owned(), ts,
+        })?;
         self.seen.insert(nonce.to_owned());
         self.done.insert(id.to_owned());
         Ok(())
     }
+
     pub fn exec_audit(&self, request_id: &str, task_id: &str, rc: i32) -> Result<(), String> {
         append(&self.dir.join("exec.jsonl"), &ExecRow {
             request_id: request_id.to_owned(), id: task_id.to_owned(), rc,
         })
     }
+}
+
+fn read_lines(path: &PathBuf) -> Result<Vec<String>, String> {
+    if !path.exists() { return Ok(Vec::new()); }
+    let body = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    Ok(body.lines().filter(|line| !line.trim().is_empty()).map(str::to_owned).collect())
 }
 
 fn append<T: Serialize>(path: &PathBuf, row: &T) -> Result<(), String> {
@@ -140,8 +271,8 @@ fn append<T: Serialize>(path: &PathBuf, row: &T) -> Result<(), String> {
     file.write_all(line.as_bytes()).and_then(|_| file.write_all(b"\n"))
         .map_err(|e| format!("append: {e}"))
 }
-#[derive(Serialize)] struct SeenRow { key: String }
-#[derive(Serialize)] struct DoneRow { key: String, sandbox: String }
+#[derive(Serialize, Deserialize)] struct SeenRow { key: String, #[serde(default)] ts: i64 }
+#[derive(Serialize, Deserialize)] struct DoneRow { key: String, sandbox: String, #[serde(default)] ts: i64 }
 #[derive(Serialize)] struct ExecRow { request_id: String, id: String, rc: i32 }
 
 /// Terminal record from stdout, or a rejection record (section 2).
@@ -234,13 +365,43 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         {
             let mut ledger = Ledger::open(dir.clone()).unwrap();
-            ledger.check("n1", "t1").unwrap();
-            ledger.record("n1", "t1", "sb1").unwrap();
+            ledger.reserve("n1", "t1", "sb1").unwrap();
         }
         let ledger = Ledger::open(dir).unwrap();
         assert_eq!(ledger.check("n1", "t2"), Err(Reject::ReplayedNonce));
         assert_eq!(ledger.check("n2", "t1"), Err(Reject::DuplicateTask));
         ledger.check("n2", "t2").unwrap();
+    }
+    #[test]
+    fn expired_nonce_is_dropped_on_reopen() {
+        let dir = std::env::temp_dir().join(format!("fh-task-ttl-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let old = now_ms() - DEFAULT_WINDOW_MS - 1000;
+        fs::write(dir.join("seen.jsonl"), format!("{{\"key\":\"n-old\",\"ts\":{old}}}\n")).unwrap();
+        let ledger = Ledger::open_with_window(dir, DEFAULT_WINDOW_MS).unwrap();
+        assert_eq!(ledger.check("n-old", "t1"), Ok(()));
+    }
+    #[test]
+    fn reserve_is_atomic_across_ledger_instances() {
+        let dir = std::env::temp_dir().join(format!("fh-task-atomic-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut a = Ledger::open(dir.clone()).unwrap();
+        let mut b = Ledger::open(dir).unwrap();
+        a.reserve("n1", "t1", "sb1").unwrap();
+        assert_eq!(b.reserve("n1", "t2", "sb2"), Err("replayed_nonce".to_owned()));
+        assert_eq!(b.reserve("n2", "t1", "sb2"), Err("duplicate_task".to_owned()));
+        b.reserve("n2", "t2", "sb2").unwrap();
+    }
+    #[test]
+    fn reserve_writes_timestamped_rows() {
+        let dir = std::env::temp_dir().join(format!("fh-task-ts-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        Ledger::open(dir.clone()).unwrap().reserve("n1", "t1", "sb1").unwrap();
+        let seen = fs::read_to_string(dir.join("seen.jsonl")).unwrap();
+        let done = fs::read_to_string(dir.join("done.jsonl")).unwrap();
+        assert!(seen.contains("\"ts\""), "seen row lacks ts: {seen}");
+        assert!(done.contains("\"ts\""), "done row lacks ts: {done}");
     }
     #[test]
     fn crosscheck_accepts_consistent_record() {

@@ -1,7 +1,9 @@
 //! Tokio actor owning the single OpenShell client. The UI never touches async.
 
 use fh_core::{Command, CreateSandboxRequest, Event, GatewayConfig, SandboxInfo, TaskOutcome, TaskSettings, TaskSubmit};
-use fh_task::{crosscheck, fresh_id_nonce, Crosscheck, Ledger, TaskSigner, TerminalRecord};
+use fh_task::{
+    crosscheck, fresh_id_nonce, fresh_request_id, Crosscheck, Ledger, TaskSigner, TerminalRecord,
+};
 use futures::StreamExt;
 use openshell_sdk::{
     ClientConfig, DeleteOptions, ListOptions, OpenShellClient, SandboxSpec, WatchEvent, WatchOptions,
@@ -47,6 +49,7 @@ pub trait GatewayBackend: Send {
         session: String,
         gateway_key: String,
         envelope_line: String,
+        request_id: String,
     ) -> BoxFuture<'_, Result<TaskRun, String>>;
 }
 
@@ -200,8 +203,11 @@ impl GatewayBackend for SdkBackend {
         session: String,
         gateway_key: String,
         envelope_line: String,
+        _request_id: String,
     ) -> BoxFuture<'_, Result<TaskRun, String>> {
         Box::pin(async move {
+            // openshell-sdk's ExecOptions exposes no request_id field, so the FHSP id
+            // is recorded in the exec ledger but cannot be sent on the exec RPC.
             let binary = self.binary.clone();
             let client = self.client().await?;
             let args = vec![
@@ -412,7 +418,8 @@ async fn handle_task<B: GatewayBackend>(
         }
     };
     let (id, nonce) = fresh_id_nonce();
-    if let Err(reason) = ledger.check(&nonce, &id) {
+    let request_id = fresh_request_id();
+    if let Err(reason) = ledger.reserve(&nonce, &id, &request.sandbox) {
         let _ = events.send(Event::TaskFinished(TaskOutcome {
             id,
             status: "rejected".to_owned(),
@@ -440,7 +447,10 @@ async fn handle_task<B: GatewayBackend>(
     };
     let session = settings.session.clone().unwrap_or_else(|| format!("sessions/{id}"));
     let _ = events.send(Event::TaskStarted { id: id.clone() });
-    let run = match backend.run_task(request.sandbox.clone(), session, signer.public_key_hex(), line).await {
+    let run = match backend
+        .run_task(request.sandbox.clone(), session, signer.public_key_hex(), line, request_id.clone())
+        .await
+    {
         Ok(value) => value,
         Err(error) => {
             let _ = events.send(Event::TaskFinished(TaskOutcome {
@@ -490,10 +500,7 @@ async fn handle_task<B: GatewayBackend>(
             }
         }
     };
-    let _ = ledger.exec_audit("manual", &id, run.exit_code);
-    if outcome.status == "done" || outcome.status == "error" || outcome.status == "rejected" {
-        let _ = ledger.record(&nonce, &id, &request.sandbox);
-    }
+    let _ = ledger.exec_audit(&request_id, &id, run.exit_code);
     let _ = events.send(Event::TaskFinished(outcome));
 }
 
@@ -574,6 +581,7 @@ mod tests {
             _session: String,
             _gateway_key: String,
             envelope_line: String,
+            _request_id: String,
         ) -> BoxFuture<'_, Result<TaskRun, String>> {
             Box::pin(async move {
                 let id = serde_json::from_str::<serde_json::Value>(&envelope_line)
@@ -676,6 +684,67 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(3), task).await.unwrap().unwrap();
     }
 
+    fn assert_uuid_v4(value: &str) {
+        assert_eq!(value.len(), 36, "uuid length: {value}");
+        let bytes = value.as_bytes();
+        for (i, byte) in bytes.iter().enumerate() {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                assert_eq!(*byte, b'-', "uuid hyphen at {i}: {value}");
+            } else {
+                assert!((*byte as char).is_ascii_hexdigit(), "uuid hex at {i}: {value}");
+            }
+        }
+        assert_eq!(bytes[14], b'4', "uuid version nibble: {value}");
+        assert!(matches!(bytes[19], b'8' | b'9' | b'a' | b'b'), "uuid variant: {value}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn consecutive_tasks_write_distinct_uuid_v4_request_ids() {
+        let dir = std::env::temp_dir().join(format!("fh-gw-reqid-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (commands, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (evt_tx, evt_rx) = mpsc::channel();
+        let settings = TaskSettings {
+            seed_hex: "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f".to_owned(),
+            ledger_dir: dir.clone(),
+            binary: "/sandbox/freehand-mbt.exe".to_owned(),
+            session: None,
+        };
+        let task = tokio::spawn(run_actor(FakeBackend, settings, cmd_rx, evt_tx));
+
+        assert!(matches!(next(&evt_rx).await, Event::Health { .. }));
+        assert!(matches!(next(&evt_rx).await, Event::Sandboxes(_)));
+        for text in ["first task", "second task"] {
+            commands.send(Command::SubmitTask(TaskSubmit {
+                text: text.into(),
+                sandbox: "sb1".into(),
+            })).unwrap();
+            assert!(matches!(next(&evt_rx).await, Event::TaskStarted { .. }));
+            let outcome = match next(&evt_rx).await {
+                Event::TaskFinished(outcome) => outcome,
+                other => panic!("expected TaskFinished, got {other:?}"),
+            };
+            assert_eq!(outcome.status, "done", "detail={}", outcome.detail);
+        }
+        commands.send(Command::Shutdown).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), task).await.unwrap().unwrap();
+
+        let body = std::fs::read_to_string(dir.join("exec.jsonl")).expect("exec.jsonl exists");
+        let rows: Vec<serde_json::Value> = body
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| serde_json::from_str(line).expect("exec audit row"))
+            .collect();
+        assert_eq!(rows.len(), 2, "one exec audit per task");
+        let first = rows[0]["request_id"].as_str().expect("request_id");
+        let second = rows[1]["request_id"].as_str().expect("request_id");
+        assert_uuid_v4(first);
+        assert_uuid_v4(second);
+        assert_ne!(first, second, "each attempt needs a fresh request_id");
+        assert_eq!(rows[0].as_object().unwrap().len(), 3, "audit only stores id fields");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Real FHSP loop: sign a task, exec it in a live sandbox, cross-check.
     /// Requires a sandbox (FH_E2E_SANDBOX, default e2e2) with the rebuilt workload and a session at
     /// /sandbox/sessions/e2erun; the model key lives only in the sandbox env.
@@ -707,6 +776,7 @@ mod tests {
                 std::env::var("FH_E2E_SESSION").unwrap_or_else(|_| "/sandbox/sessions/e2erun".to_owned()),
                 signer.public_key_hex(),
                 line,
+                fresh_request_id(),
             )
             .await
             .expect("live task run");
