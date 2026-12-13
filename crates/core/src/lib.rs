@@ -74,6 +74,8 @@ pub struct TaskSettings {
     pub binary: String,
     /// Fixed session dir override; when None the scheduler uses sessions/<id>.
     pub session: Option<String>,
+    /// Auto-stop a Ready sandbox after this much idle time. Zero disables it.
+    pub idle_timeout_ms: u64,
 }
 
 impl TaskSettings {
@@ -86,6 +88,10 @@ impl TaskSettings {
             binary: std::env::var("FH_TASK_BINARY")
                 .unwrap_or_else(|_| "/sandbox/freehand-mbt.exe".to_owned()),
             session: std::env::var("FH_TASK_SESSION").ok().filter(|s| !s.is_empty()),
+            idle_timeout_ms: std::env::var("FH_IDLE_TIMEOUT_MS")
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(0),
         }
     }
 }
@@ -113,6 +119,8 @@ pub enum Command {
     ListSandboxes,
     CreateSandbox(CreateSandboxRequest),
     DeleteSandbox(String),
+    StopSandbox(String),
+    StartSandbox(String),
     WatchLogs(String),
     StopLogs,
     SubmitTask(TaskSubmit),
@@ -157,6 +165,11 @@ mod tests {
     fn task_settings_default_ledger() {
         let s = TaskSettings::from_env();
         assert_eq!(s.ledger_dir, std::path::PathBuf::from("ledger"));
+    }
+
+    #[test]
+    fn idle_timeout_defaults_to_disabled() {
+        assert_eq!(TaskSettings::from_env().idle_timeout_ms, 0);
     }
 
     #[test]

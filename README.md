@@ -38,6 +38,18 @@ $env:OPENSHELL_GATEWAY_INSECURE='true'
 cargo test -p fh-gateway -- --ignored --nocapture
 ```
 
+## Idle policy (M4)
+
+Spike result: this Docker compute driver rejects suspend/resume
+(`compute driver does not support sandbox suspend`), but stop/start works and
+preserves the sandbox filesystem (verified with a marker file). So idle parking
+uses stop/start, not suspend/resume.
+
+- Set `FH_IDLE_TIMEOUT_MS` to a positive value to auto-stop a Ready sandbox
+  after that much idle time following a task. Zero (default) disables it.
+- Manual `Stop` / `Start` buttons are available in the sandbox list.
+- Resume-on-task is not automatic: start the sandbox before submitting a task.
+
 ## Ledger (M3)
 
 The scheduler ledger is the authoritative replay/duplicate defence:
@@ -72,6 +84,7 @@ Verified result: status=done, summary=READY, exit=0.
 | `FH_TASK_LEDGER` | `ledger` | Directory for the append-only nonce/id ledger |
 | `FH_TASK_BINARY` | `/sandbox/freehand-mbt.exe` | Workload binary path in the sandbox |
 | `FH_TASK_SESSION` | (empty) | Fixed session dir; empty uses `sessions/<id>` |
+| `FH_IDLE_TIMEOUT_MS` | `0` | Auto-stop idle sandboxes after N ms; 0 disables |
 
 The signing seed never enters a container. The workload verifies with the
 pinned public key; derive it from the seed when provisioning `freehand-mbt`.
@@ -86,6 +99,6 @@ No credentials are read or stored. Errors are shown as text; no secret is logged
 
 ## Scope
 
-M3 complete: health + sandbox CRUD + live logs + signed task loop with
-cross-check + persistent, TTL-aware, cross-process-safe ledger. The workload
-must read the envelope from stdin and call `Gate.accept` for an end-to-end run.
+M4 complete: health + sandbox CRUD + live logs + signed task loop with
+cross-check + persistent ledger + stop/start idle parking. The workload must
+read the envelope from stdin and call `Gate.accept` for an end-to-end run.

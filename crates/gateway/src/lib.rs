@@ -8,6 +8,7 @@ use futures::StreamExt;
 use openshell_sdk::{
     ClientConfig, DeleteOptions, ListOptions, OpenShellClient, SandboxSpec, WatchEvent, WatchOptions,
 };
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -35,6 +36,10 @@ pub trait GatewayBackend: Send {
     fn list(&mut self) -> BoxFuture<'_, Result<Vec<SandboxInfo>, String>>;
     fn create(&mut self, request: CreateSandboxRequest) -> BoxFuture<'_, Result<(), String>>;
     fn delete(&mut self, name: String) -> BoxFuture<'_, Result<(), String>>;
+    /// Stop/start preserve the sandbox and its filesystem. Used for idle
+    /// parking because this compute driver does not support suspend/resume.
+    fn stop(&mut self, name: String) -> BoxFuture<'_, Result<(), String>>;
+    fn start(&mut self, name: String) -> BoxFuture<'_, Result<(), String>>;
     /// Spawns the log stream; the returned handle is aborted on StopLogs/Shutdown.
     fn watch_logs(
         &mut self,
@@ -151,6 +156,28 @@ impl GatewayBackend for SdkBackend {
                 .delete_sandbox(&name, DeleteOptions::default())
                 .await
                 .map_err(|e| format!("delete failed: {e}"))?;
+            Ok(())
+        })
+    }
+
+    fn stop(&mut self, name: String) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            self.client()
+                .await?
+                .stop_sandbox(&name)
+                .await
+                .map_err(|e| format!("stop failed: {e}"))?;
+            Ok(())
+        })
+    }
+
+    fn start(&mut self, name: String) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            self.client()
+                .await?
+                .start_sandbox(&name)
+                .await
+                .map_err(|e| format!("start failed: {e}"))?;
             Ok(())
         })
     }
@@ -333,7 +360,21 @@ pub async fn run_actor<B: GatewayBackend>(
     let signer = TaskSigner::from_seed(&settings.seed_hex).ok();
     let mut ledger = Ledger::open(settings.ledger_dir.clone()).ok();
 
-    while let Some(command) = commands.recv().await {
+    let mut last_used: HashMap<String, std::time::Instant> = HashMap::new();
+    let poll = Duration::from_millis(settings.idle_timeout_ms.clamp(50, 1000));
+    loop {
+        let command = if settings.idle_timeout_ms > 0 {
+            match tokio::time::timeout(poll, commands.recv()).await {
+                Ok(Some(command)) => command,
+                Ok(None) => break,
+                Err(_) => {
+                    auto_stop_idle(&events, &mut backend, &mut last_used, settings.idle_timeout_ms).await;
+                    continue;
+                }
+            }
+        } else {
+            match commands.recv().await { Some(command) => command, None => break }
+        };
         match command {
             Command::RefreshHealth => emit_health(&events, &mut backend).await,
             Command::ListSandboxes => refresh_list(&events, &mut backend).await,
@@ -349,6 +390,20 @@ pub async fn run_actor<B: GatewayBackend>(
                     }
                 }
             }
+            Command::StopSandbox(name) => match backend.stop(name.clone()).await {
+                Ok(()) => {
+                    let _ = events.send(Event::Notice(format!("stopped {name}")));
+                    refresh_list(&events, &mut backend).await;
+                }
+                Err(message) => { let _ = events.send(Event::Error(message)); }
+            },
+            Command::StartSandbox(name) => match backend.start(name.clone()).await {
+                Ok(()) => {
+                    let _ = events.send(Event::Notice(format!("started {name}")));
+                    refresh_list(&events, &mut backend).await;
+                }
+                Err(message) => { let _ = events.send(Event::Error(message)); }
+            },
             Command::DeleteSandbox(name) => match backend.delete(name.clone()).await {
                 Ok(()) => {
                     let _ = events.send(Event::Notice(format!("deleted {name}")));
@@ -375,6 +430,7 @@ pub async fn run_actor<B: GatewayBackend>(
                 }
             }
             Command::SubmitTask(request) => {
+                last_used.insert(request.sandbox.clone(), std::time::Instant::now());
                 handle_task(&events, &mut backend, signer.as_ref(), ledger.as_mut(), &settings, request).await;
             }
             Command::Shutdown => break,
@@ -382,6 +438,31 @@ pub async fn run_actor<B: GatewayBackend>(
     }
     if let Some(task) = log_task {
         task.abort();
+    }
+}
+
+async fn auto_stop_idle<B: GatewayBackend>(
+    events: &Sender<Event>,
+    backend: &mut B,
+    last_used: &mut HashMap<String, std::time::Instant>,
+    timeout_ms: u64,
+) {
+    let now = std::time::Instant::now();
+    let due: Vec<String> = last_used
+        .iter()
+        .filter(|(_, seen)| now.duration_since(**seen).as_millis() >= timeout_ms as u128)
+        .map(|(name, _)| name.clone())
+        .collect();
+    for name in due {
+        match backend.stop(name.clone()).await {
+            Ok(()) => {
+                last_used.remove(&name);
+                let _ = events.send(Event::Notice(format!("auto-stopped idle sandbox {name}")));
+            }
+            Err(error) => {
+                let _ = events.send(Event::Error(format!("auto-stop {name}: {error}")));
+            }
+        }
     }
 }
 
@@ -587,6 +668,12 @@ mod tests {
                 Ok(())
             })
         }
+        fn stop(&mut self, _name: String) -> BoxFuture<'_, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn start(&mut self, _name: String) -> BoxFuture<'_, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
         fn watch_logs(
             &mut self,
             name: String,
@@ -632,12 +719,18 @@ mod tests {
     struct CountingBackend {
         inner: FakeBackend,
         runs: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        stops: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     }
     impl GatewayBackend for CountingBackend {
         fn health(&mut self) -> BoxFuture<'_, Result<HealthSnapshot, String>> { self.inner.health() }
         fn list(&mut self) -> BoxFuture<'_, Result<Vec<SandboxInfo>, String>> { self.inner.list() }
         fn create(&mut self, r: CreateSandboxRequest) -> BoxFuture<'_, Result<(), String>> { self.inner.create(r) }
         fn delete(&mut self, n: String) -> BoxFuture<'_, Result<(), String>> { self.inner.delete(n) }
+        fn stop(&mut self, n: String) -> BoxFuture<'_, Result<(), String>> {
+            self.stops.lock().unwrap().push(n.clone());
+            self.inner.stop(n)
+        }
+        fn start(&mut self, n: String) -> BoxFuture<'_, Result<(), String>> { self.inner.start(n) }
         fn watch_logs(&mut self, n: String, e: Sender<Event>) -> BoxFuture<'_, Result<LogTask, String>> {
             self.inner.watch_logs(n, e)
         }
@@ -675,6 +768,7 @@ mod tests {
             ledger_dir: std::env::temp_dir().join(format!("fh-gw-test-{}", std::process::id())),
             binary: "/sandbox/freehand-mbt.exe".to_owned(),
             session: None,
+            idle_timeout_ms: 0,
         };
         let _ = std::fs::remove_dir_all(&settings.ledger_dir);
         let task = tokio::spawn(run_actor(FakeBackend, settings, cmd_rx, evt_tx));
@@ -715,6 +809,7 @@ mod tests {
             ledger_dir: std::env::temp_dir().join(format!("fh-gw-task-test-{}", std::process::id())),
             binary: "/sandbox/freehand-mbt.exe".to_owned(),
             session: None,
+            idle_timeout_ms: 0,
         };
         let _ = std::fs::remove_dir_all(&settings.ledger_dir);
         let task = tokio::spawn(run_actor(FakeBackend, settings, cmd_rx, evt_tx));
@@ -761,6 +856,7 @@ mod tests {
             ledger_dir: dir.clone(),
             binary: "/sandbox/freehand-mbt.exe".to_owned(),
             session: None,
+            idle_timeout_ms: 0,
         };
         let task = tokio::spawn(run_actor(FakeBackend, settings, cmd_rx, evt_tx));
 
@@ -798,6 +894,41 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn idle_sandbox_is_stopped_after_timeout() {
+        const SEED: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+        let dir = std::env::temp_dir().join(format!("fh-gw-idle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let stops = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut backend = CountingBackend {
+            inner: FakeBackend,
+            runs: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            stops: stops.clone(),
+        };
+        let settings = TaskSettings {
+            seed_hex: SEED.to_owned(),
+            ledger_dir: dir,
+            binary: "/sandbox/freehand-mbt.exe".to_owned(),
+            session: Some("/sandbox/sessions/idle".to_owned()),
+            idle_timeout_ms: 80,
+        };
+        let (commands, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (evt_tx, _evt_rx) = mpsc::channel();
+        let actor = tokio::spawn(run_actor(backend, settings, cmd_rx, evt_tx));
+        commands.send(Command::SubmitTask(TaskSubmit {
+            text: "hello".to_owned(),
+            sandbox: "sb1".to_owned(),
+        })).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            if !stops.lock().unwrap().is_empty() { break; }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(stops.lock().unwrap().as_slice(), &["sb1".to_owned()]);
+        commands.send(Command::Shutdown).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), actor).await.unwrap().unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn replay_after_restart_is_rejected_without_executing_workload() {
         use std::sync::atomic::Ordering;
         const SEED: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
@@ -805,12 +936,17 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("fh-gw-replay-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let runs = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let mut backend = CountingBackend { inner: FakeBackend, runs: runs.clone() };
+        let mut backend = CountingBackend {
+            inner: FakeBackend,
+            runs: runs.clone(),
+            stops: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+        };
         let settings = TaskSettings {
             seed_hex: SEED.to_owned(),
             ledger_dir: dir.clone(),
             binary: "/sandbox/freehand-mbt.exe".to_owned(),
             session: Some("/sandbox/sessions/replay".to_owned()),
+            idle_timeout_ms: 0,
         };
         let id = "t_replay".to_owned();
         let nonce = "a1".repeat(16);

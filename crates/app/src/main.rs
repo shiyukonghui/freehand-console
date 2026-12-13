@@ -151,6 +151,12 @@ impl eframe::App for ConsoleApp {
                 });
                 if let Some(name) = self.selected.clone() {
                     ui.horizontal(|ui| {
+                        if ui.button("Stop").clicked() {
+                            self.gateway.post(Command::StopSandbox(name.clone()));
+                        }
+                        if ui.button("Start").clicked() {
+                            self.gateway.post(Command::StartSandbox(name.clone()));
+                        }
                         if ui.button("Delete").clicked() {
                             self.gateway.post(Command::DeleteSandbox(name.clone()));
                         }
