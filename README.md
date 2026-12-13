@@ -38,6 +38,26 @@ $env:OPENSHELL_GATEWAY_INSECURE='true'
 cargo test -p fh-gateway -- --ignored --nocapture
 ```
 
+## Credential boundary (M5)
+
+- Gateway endpoint and TLS skip-verify come from env (`OPENSHELL_GATEWAY_*`);
+  there are no CLI flags carrying credentials.
+- The Ed25519 signing seed comes only from `FH_TASK_SEED`. `TaskSettings` has
+  a redacting `Debug` impl so the seed cannot reach a log or panic message.
+- The model API key is never read by this app. It stays in the sandbox
+  environment, injected at sandbox creation; only its variable name lives in
+  the session `config.json`.
+- The UI shows the gateway endpoint and phase only; no secret is rendered.
+- The ledger records request id, task id and exit code - never task text or
+  credentials.
+
+## Packaging
+
+Build a release binary with `cargo build --release -p fh-console`. The
+executable is `target/release/fh-console`; `Cargo.lock` pins all dependencies.
+No runtime files are required beyond the gateway endpoint and, for tasks, the
+signing seed and ledger directory.
+
 ## Idle policy (M4)
 
 Spike result: this Docker compute driver rejects suspend/resume
@@ -99,6 +119,7 @@ No credentials are read or stored. Errors are shown as text; no secret is logged
 
 ## Scope
 
-M4 complete: health + sandbox CRUD + live logs + signed task loop with
-cross-check + persistent ledger + stop/start idle parking. The workload must
-read the envelope from stdin and call `Gate.accept` for an end-to-end run.
+M5 complete: health + sandbox CRUD + live logs + signed task loop with
+cross-check + persistent ledger + stop/start idle parking + credential audit.
+The workload must read the envelope from stdin and call `Gate.accept` for an
+end-to-end run.

@@ -66,7 +66,7 @@ impl CreateSandboxRequest {
 }
 
 /// Signing seed and ledger location for the scheduler side of FHSP v1.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct TaskSettings {
     pub seed_hex: String,
     pub ledger_dir: std::path::PathBuf,
@@ -76,6 +76,19 @@ pub struct TaskSettings {
     pub session: Option<String>,
     /// Auto-stop a Ready sandbox after this much idle time. Zero disables it.
     pub idle_timeout_ms: u64,
+}
+
+/// Debug redacts the signing seed so a log or panic never prints private key material.
+impl std::fmt::Debug for TaskSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TaskSettings")
+            .field("seed_hex", &"<redacted>")
+            .field("ledger_dir", &self.ledger_dir)
+            .field("binary", &self.binary)
+            .field("session", &self.session)
+            .field("idle_timeout_ms", &self.idle_timeout_ms)
+            .finish()
+    }
 }
 
 impl TaskSettings {
@@ -165,6 +178,20 @@ mod tests {
     fn task_settings_default_ledger() {
         let s = TaskSettings::from_env();
         assert_eq!(s.ledger_dir, std::path::PathBuf::from("ledger"));
+    }
+
+    #[test]
+    fn debug_redacts_signing_seed() {
+        let settings = TaskSettings {
+            seed_hex: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned(),
+            ledger_dir: std::path::PathBuf::from("ledger"),
+            binary: "/sandbox/freehand-mbt.exe".to_owned(),
+            session: None,
+            idle_timeout_ms: 0,
+        };
+        let text = format!("{:?}", settings);
+        assert!(!text.contains("0123456789abcdef"), "seed leaked in Debug: {text}");
+        assert!(text.contains("<redacted>"));
     }
 
     #[test]
