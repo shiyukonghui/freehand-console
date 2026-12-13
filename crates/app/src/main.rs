@@ -67,14 +67,22 @@ impl ConsoleApp {
         ui.separator();
         ui.label(egui::RichText::new("RESOURCES").weak().small());
         let containers = self.sandboxes.len();
-        if ui.selectable_label(self.view == View::Containers, format!("▣  Containers  ({containers})")).clicked() {
-            self.view = View::Containers;
-        }
-        if ui.selectable_label(self.view == View::Images, "▤  Images").clicked() {
-            self.view = View::Images;
-        }
-        if ui.selectable_label(self.view == View::Volumes, "▥  Volumes").clicked() {
-            self.view = View::Volumes;
+        let items = [
+            (View::Containers, format!("▣   Containers  ({containers})")),
+            (View::Images, "▤   Images".to_owned()),
+            (View::Volumes, "▥   Volumes".to_owned()),
+        ];
+        for (view, label) in items {
+            let selected = self.view == view;
+            let fill = if selected {
+                ui.visuals().selection.bg_fill
+            } else {
+                ui.visuals().widgets.inactive.bg_fill
+            };
+            let button = egui::Button::new(egui::RichText::new(label).size(15.0)).fill(fill);
+            if ui.add_sized([196.0, 36.0], button).clicked() {
+                self.view = view;
+            }
         }
     }
 
@@ -257,8 +265,12 @@ impl eframe::App for ConsoleApp {
                 ui.label(egui::RichText::new(version).small());
             });
         });
-        egui::Panel::left("nav").default_size(220.0).show(ui, |ui| self.nav_panel(ui));
+        egui::Panel::left("nav")
+            .exact_size(220.0)
+            .resizable(false)
+            .show(ui, |ui| self.nav_panel(ui));
         egui::CentralPanel::default().show(ui, |ui| {
+            ui.set_min_width(640.0);
             match self.view {
                 View::Containers => self.containers_list(ui),
                 View::Images => self.placeholder_list(ui, "Images",
