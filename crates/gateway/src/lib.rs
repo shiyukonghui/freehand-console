@@ -677,10 +677,10 @@ mod tests {
     }
 
     /// Real FHSP loop: sign a task, exec it in a live sandbox, cross-check.
-    /// Requires sandbox e2e1 with the rebuilt workload and a session at
+    /// Requires a sandbox (FH_E2E_SANDBOX, default e2e2) with the rebuilt workload and a session at
     /// /sandbox/sessions/e2erun; the model key lives only in the sandbox env.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[ignore = "requires live gateway + e2e1 sandbox prepared with a model key"]
+    #[ignore = "requires live gateway + a sandbox prepared with a model key"]
     async fn sdk_backend_live_task_end_to_end() {
         let seed = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
         let signer = fh_task::TaskSigner::from_seed(seed).unwrap();
@@ -703,8 +703,8 @@ mod tests {
         );
         let run = backend
             .run_task(
-                "e2e1".to_owned(),
-                "/sandbox/sessions/e2erun".to_owned(),
+                std::env::var("FH_E2E_SANDBOX").unwrap_or_else(|_| "e2e2".to_owned()),
+                std::env::var("FH_E2E_SESSION").unwrap_or_else(|_| "/sandbox/sessions/e2erun".to_owned()),
                 signer.public_key_hex(),
                 line,
             )
