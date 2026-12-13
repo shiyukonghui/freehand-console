@@ -58,6 +58,16 @@ executable is `target/release/fh-console`; `Cargo.lock` pins all dependencies.
 No runtime files are required beyond the gateway endpoint and, for tasks, the
 signing seed and ledger directory.
 
+## Layout
+
+- Left navigation: Containers / Images / Volumes, plus gateway status,
+  refresh, stop-logs and the create-sandbox form.
+- Right pane: a striped list for the selected resource. Container rows show
+  name, phase and workspace with icon actions (▶ start, ■ stop, ☰ logs, ✕
+  delete). Images and Volumes are placeholder lists until a data source is
+  chosen (the OpenShell gateway has no image/volume list API).
+- Task and log panels remain in the right pane.
+
 ## Idle policy (M4)
 
 Spike result: this Docker compute driver rejects suspend/resume
