@@ -76,15 +76,17 @@ impl ConsoleApp {
         if ui.selectable_label(self.view == View::Volumes, "▥  Volumes").clicked() {
             self.view = View::Volumes;
         }
-        ui.separator();
-        if ui.button("⟳  Refresh").clicked() {
-            self.gateway.post(Command::RefreshHealth);
-            self.gateway.post(Command::ListSandboxes);
-        }
     }
 
     fn containers_list(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Containers");
+        ui.horizontal(|ui| {
+            ui.heading("Containers");
+            ui.add_space(ui.available_width() - 40.0);
+            if ui.button("⟳").on_hover_text("Refresh").clicked() {
+                self.gateway.post(Command::RefreshHealth);
+                self.gateway.post(Command::ListSandboxes);
+            }
+        });
         let sandboxes = self.sandboxes.clone();
         let selected = self.selected.clone();
         egui::ScrollArea::vertical().show(ui, |ui| {
