@@ -3,21 +3,7 @@ use fh_core::{Command, CreateSandboxRequest, Event, GatewayConfig, SandboxInfo, 
 use fh_gateway::GatewayHandle;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum View {
-    Containers,
-    Images,
-    Volumes,
-}
-
-impl View {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Containers => "Containers",
-            Self::Images => "Images",
-            Self::Volumes => "Volumes",
-        }
-    }
-}
+enum View { Containers, Images, Volumes }
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
@@ -44,14 +30,11 @@ struct ConsoleApp {
     view: View,
     sandboxes: Vec<SandboxInfo>,
     selected: Option<String>,
+    logs_for: Option<String>,
     logs: Vec<String>,
-    watching: Option<String>,
     name: String,
     image: String,
     command: String,
-    task_text: String,
-    running: Option<String>,
-    result: Option<fh_core::TaskOutcome>,
 }
 
 impl ConsoleApp {
@@ -68,14 +51,11 @@ impl ConsoleApp {
             view: View::Containers,
             sandboxes: Vec::new(),
             selected: None,
+            logs_for: None,
             logs: Vec::new(),
-            watching: None,
             name: String::new(),
             image: "fmbprobe:latest".into(),
             command: "sleep infinity".into(),
-            task_text: String::new(),
-            running: None,
-            result: None,
         }
     }
 
@@ -99,16 +79,10 @@ impl ConsoleApp {
             self.view = View::Volumes;
         }
         ui.separator();
-        ui.horizontal(|ui| {
-            if ui.button("⟳").on_hover_text("Refresh").clicked() {
-                self.gateway.post(Command::RefreshHealth);
-                self.gateway.post(Command::ListSandboxes);
-            }
-            if ui.button("⊘").on_hover_text("Stop logs").clicked() {
-                self.gateway.post(Command::StopLogs);
-                self.watching = None;
-            }
-        });
+        if ui.button("⟳  Refresh").clicked() {
+            self.gateway.post(Command::RefreshHealth);
+            self.gateway.post(Command::ListSandboxes);
+        }
         ui.separator();
         ui.label(egui::RichText::new("CREATE SANDBOX").weak().small());
         ui.label("Name");
@@ -132,38 +106,51 @@ impl ConsoleApp {
         let sandboxes = self.sandboxes.clone();
         let selected = self.selected.clone();
         egui::ScrollArea::vertical().show(ui, |ui| {
-            egui::Grid::new("containers").num_columns(4).striped(true).show(ui, |ui| {
-                ui.strong("Name");
-                ui.strong("Phase");
-                ui.strong("Workspace");
-                ui.strong("Actions");
-                ui.end_row();
-                for sandbox in &sandboxes {
-                    if ui.selectable_label(selected.as_deref() == Some(sandbox.name.as_str()), &sandbox.name).clicked() {
-                        self.selected = Some(sandbox.name.clone());
-                        self.logs.clear();
-                    }
-                    ui.label(&sandbox.phase);
-                    ui.label(&sandbox.workspace);
-                    ui.horizontal(|ui| {
-                        if ui.button("▶").on_hover_text("Start").clicked() {
-                            self.gateway.post(Command::StartSandbox(sandbox.name.clone()));
-                        }
-                        if ui.button("■").on_hover_text("Stop").clicked() {
-                            self.gateway.post(Command::StopSandbox(sandbox.name.clone()));
-                        }
-                        if ui.button("☰").on_hover_text("Watch logs").clicked() {
-                            self.logs.clear();
-                            self.watching = Some(sandbox.name.clone());
-                            self.gateway.post(Command::WatchLogs(sandbox.name.clone()));
-                        }
-                        if ui.button("✕").on_hover_text("Delete").clicked() {
-                            self.gateway.post(Command::DeleteSandbox(sandbox.name.clone()));
-                        }
-                    });
-                    ui.end_row();
-                }
+            ui.horizontal(|ui| {
+                ui.add_sized([180.0, 20.0], egui::Label::new(egui::RichText::new("Name").strong().size(14.0)));
+                ui.add_sized([90.0, 20.0], egui::Label::new(egui::RichText::new("Phase").strong().size(14.0)));
+                ui.add_sized([100.0, 20.0], egui::Label::new(egui::RichText::new("Workspace").strong().size(14.0)));
+                ui.label(egui::RichText::new("Actions").strong().size(14.0));
             });
+            ui.separator();
+            for (index, sandbox) in sandboxes.iter().enumerate() {
+                let background = if index % 2 == 0 {
+                    ui.visuals().faint_bg_color
+                } else {
+                    ui.visuals().panel_fill
+                };
+                egui::Frame::new()
+                    .fill(background)
+                    .inner_margin(egui::Margin::symmetric(8, 6))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let name = egui::RichText::new(&sandbox.name).size(17.0);
+                            if ui.selectable_label(
+                                selected.as_deref() == Some(sandbox.name.as_str()), name,
+                            ).clicked() {
+                                self.selected = Some(sandbox.name.clone());
+                            }
+                            ui.add_sized([90.0, 28.0], egui::Label::new(
+                                egui::RichText::new(&sandbox.phase).size(15.0)));
+                            ui.add_sized([100.0, 28.0], egui::Label::new(
+                                egui::RichText::new(&sandbox.workspace).size(15.0)));
+                            if ui.button("▶").on_hover_text("Start").clicked() {
+                                self.gateway.post(Command::StartSandbox(sandbox.name.clone()));
+                            }
+                            if ui.button("■").on_hover_text("Stop").clicked() {
+                                self.gateway.post(Command::StopSandbox(sandbox.name.clone()));
+                            }
+                            if ui.button("☰").on_hover_text("View logs").clicked() {
+                                self.logs.clear();
+                                self.logs_for = Some(sandbox.name.clone());
+                                self.gateway.post(Command::WatchLogs(sandbox.name.clone()));
+                            }
+                            if ui.button("✕").on_hover_text("Delete").clicked() {
+                                self.gateway.post(Command::DeleteSandbox(sandbox.name.clone()));
+                            }
+                        });
+                    });
+            }
         });
     }
 
@@ -174,45 +161,28 @@ impl ConsoleApp {
         ui.label("No items to display.");
     }
 
-    fn task_panel(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Task (FHSP v1)");
-        ui.label("Task text (sent to the workload via exec stdin):");
-        ui.text_edit_multiline(&mut self.task_text);
-        ui.horizontal(|ui| {
-            let enabled = self.running.is_none();
-            if ui.add_enabled(enabled, egui::Button::new("▶  Run task")).clicked() {
-                let sandbox = self.selected.clone().unwrap_or_default();
-                if sandbox.is_empty() {
-                    self.error = Some("select a container first".to_owned());
-                } else if self.task_text.trim().is_empty() {
-                    self.error = Some("task text is empty".to_owned());
-                } else {
-                    self.gateway.post(Command::SubmitTask(fh_core::TaskSubmit {
-                        text: self.task_text.clone(),
-                        sandbox,
-                    }));
-                    self.error = None;
-                    self.result = None;
-                }
-            }
-            if let Some(id) = &self.running { ui.label(format!("running: {id}")); }
-        });
-        if let Some(result) = &self.result {
-            ui.label(format!("result: {} | id={} | {}",
-                result.status, result.id,
-                if result.detail.is_empty() { &result.summary } else { &result.detail }));
+    fn logs_window(&mut self, ctx: &egui::Context) {
+        let Some(name) = self.logs_for.clone() else { return; };
+        let mut open = true;
+        egui::Window::new(format!("Logs: {name}"))
+            .open(&mut open)
+            .default_size([900.0, 560.0])
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if ui.button("■  Stop logs").clicked() {
+                        self.gateway.post(Command::StopLogs);
+                    }
+                });
+                ui.separator();
+                let logs = self.logs.clone();
+                egui::ScrollArea::vertical().stick_to_bottom(true).show(ui, |ui| {
+                    for line in &logs { ui.monospace(line); }
+                });
+            });
+        if !open {
+            self.gateway.post(Command::StopLogs);
+            self.logs_for = None;
         }
-    }
-
-    fn logs_panel(&mut self, ui: &mut egui::Ui) {
-        ui.heading(match &self.watching {
-            Some(name) => format!("Logs: {name}"),
-            None => "Logs".to_owned(),
-        });
-        let logs = self.logs.clone();
-        egui::ScrollArea::vertical().stick_to_bottom(true).show(ui, |ui| {
-            for line in &logs { ui.monospace(line); }
-        });
     }
 }
 
@@ -240,25 +210,9 @@ impl eframe::App for ConsoleApp {
                 }
                 Event::LogEnded { name, reason } => {
                     self.logs.push(format!("[{name} log ended] {reason}"));
-                    if self.watching.as_deref() == Some(name.as_str()) { self.watching = None; }
+                    if self.logs_for.as_deref() == Some(name.as_str()) { self.logs_for = None; }
                 }
-                Event::TaskStarted { id } => {
-                    self.running = Some(id);
-                    self.result = None;
-                    self.error = None;
-                }
-                Event::TaskFinished(outcome) => {
-                    self.running = None;
-                    if outcome.status == "error" || outcome.status == "rejected" {
-                        self.error = Some(if outcome.detail.is_empty() {
-                            outcome.status.clone()
-                        } else {
-                            format!("{}: {}", outcome.status, outcome.detail)
-                        });
-                    }
-                    self.result = Some(outcome);
-                }
-                Event::Error(message) => self.error = Some(message),
+                Event::TaskStarted { .. } | Event::TaskFinished(_) | Event::Error(_) => {}
             }
         });
         if changed { ctx.request_repaint(); }
@@ -289,10 +243,7 @@ impl eframe::App for ConsoleApp {
                 View::Volumes => self.placeholder_list(ui, "Volumes",
                     "OpenShell gateway exposes no volume list API; volumes are placeholders for now."),
             }
-            ui.separator();
-            self.task_panel(ui);
-            ui.separator();
-            self.logs_panel(ui);
         });
+        self.logs_window(ui.ctx());
     }
 }
