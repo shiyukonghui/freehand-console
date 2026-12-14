@@ -1,0 +1,491 @@
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Hello {
+    pub v: u32,
+    pub node_id: String,
+    pub caps: Vec<String>,
+    pub client_nonce: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct HelloAck {
+    pub session_id: String,
+    pub conn_id: String,
+    pub scheduler_pub: String,
+    pub task_pub: String,
+    #[serde(default)]
+    pub model: Value,
+    #[serde(default)]
+    pub backend_policy: Value,
+    pub server_ts: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TrustPin {
+    pub scheduler_fp: String,
+    pub task_fp: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ModelProfile {
+    pub model: Value,
+}
+
+/// The only frame body that may carry a plaintext secret. Never log, persist at
+/// rest, or include in snapshots.
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ModelCredential {
+    pub api_key_env: String,
+    pub value: String,
+    pub expires_at: i64,
+}
+
+impl std::fmt::Debug for ModelCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ModelCredential")
+            .field("api_key_env", &self.api_key_env)
+            .field("value", &"<redacted>")
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct BackendOffer {
+    pub manifest: Value,
+    #[serde(default)]
+    pub inline: Value,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct DownloadGrant {
+    pub backend_id: String,
+    pub revision: u64,
+    pub artifacts: Vec<ArtifactGrant>,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ArtifactGrant {
+    pub role: String,
+    pub name: String,
+    pub url: String,
+    pub token: String,
+    pub expires_at: i64,
+    pub digest: String,
+    pub size: u64,
+}
+
+impl std::fmt::Debug for ArtifactGrant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ArtifactGrant")
+            .field("role", &self.role)
+            .field("name", &self.name)
+            .field("url", &self.url)
+            .field("token", &"<redacted>")
+            .field("expires_at", &self.expires_at)
+            .field("digest", &self.digest)
+            .field("size", &self.size)
+            .finish()
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct DownloadRenew {
+    pub backend_id: String,
+    pub revision: u64,
+    pub role: String,
+    pub name: String,
+    pub digest: String,
+    pub offset: u64,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct DownloadRenewAck {
+    pub url: String,
+    pub token: String,
+    pub expires_at: i64,
+    #[serde(default)]
+    pub upper_bound: Option<u64>,
+}
+
+impl std::fmt::Debug for DownloadRenewAck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DownloadRenewAck")
+            .field("url", &self.url)
+            .field("token", &"<redacted>")
+            .field("expires_at", &self.expires_at)
+            .field("upper_bound", &self.upper_bound)
+            .finish()
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct DownloadedArtifact {
+    pub role: String,
+    pub name: String,
+    pub bytes: u64,
+    pub ms: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct BackendAccept {
+    pub backend_id: String,
+    pub revision: u64,
+    pub missing: Vec<String>,
+    pub downloaded: Vec<DownloadedArtifact>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct BackendReject {
+    pub backend_id: String,
+    pub revision: u64,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct BackendChunkAck {
+    pub offset: u64,
+    pub verified: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct BackendCommit {
+    pub backend_id: String,
+    pub revision: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct BackendCommitAck {
+    pub state: String,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct BackendActivate {
+    pub backend_id: String,
+    pub revision: u64,
+    pub sig: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct BackendActivateAck {
+    pub revision: u64,
+    pub health: String,
+    pub state: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct BackendRetire {
+    pub backend_id: String,
+    pub revision: u64,
+    pub reason: String,
+    pub security: bool,
+    pub sig: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct BackendRetireAck {
+    pub backend_id: String,
+    pub revision: u64,
+    pub affected_sandboxes: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct BackendRemovePrepare {
+    pub backend_id: String,
+    pub revision: u64,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct BackendRemovePlan {
+    pub plan_id: String,
+    pub nonce: String,
+    pub backend_id: String,
+    pub revision: u64,
+    pub active: bool,
+    pub busy: u64,
+    pub idle: u64,
+    pub bytes_estimate: u64,
+    pub affected_sandboxes: Vec<String>,
+    pub expires_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct BackendRemoveCommit {
+    pub plan_id: String,
+    pub nonce: String,
+    pub confirm: String,
+    pub execute_at: i64,
+    pub sig: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct BackendRemoveCancel {
+    pub plan_id: String,
+    pub sig: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct BackendRemoveAck {
+    pub plan_id: String,
+    pub backend_id: String,
+    pub revision: u64,
+    pub state: String,
+    #[serde(default)]
+    pub bytes_freed: Option<u64>,
+    #[serde(default)]
+    pub remaining_revisions: Vec<u64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct BackendStatus {
+    pub active: Option<ActiveRevision>,
+    #[serde(default)]
+    pub revisions: Vec<Value>,
+    #[serde(default)]
+    pub downloads: Vec<DownloadProgress>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ActiveRevision {
+    pub backend_id: String,
+    pub revision: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct DownloadProgress {
+    pub role: String,
+    pub name: String,
+    pub offset: u64,
+    pub digest: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct LeaseExpiry {
+    pub expires_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CapacitySlot {
+    pub backend_id: String,
+    pub revision: u64,
+    pub total: u64,
+    pub busy: u64,
+    pub free: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CapacityUpdate {
+    pub node_id: String,
+    pub slots: Vec<CapacitySlot>,
+    pub ts: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TaskAssign {
+    pub task_id: String,
+    pub request_id: String,
+    pub backend_id: String,
+    pub revision: u64,
+    pub conn_id: String,
+    pub envelope: String,
+    pub gateway_key: String,
+    pub deadline_ms: i64,
+    pub sig: String,
+    pub ts: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TaskAccepted {
+    pub task_id: String,
+    pub request_id: String,
+    pub sandbox: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TaskStarted {
+    pub task_id: String,
+    pub request_id: String,
+    pub ts: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TaskProgress {
+    pub task_id: String,
+    pub request_id: String,
+    pub seq: u64,
+    pub ts: i64,
+    #[serde(default)]
+    pub turn: Option<Value>,
+    #[serde(default)]
+    pub kind: Option<String>,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ResultArtifact {
+    pub role: String,
+    pub path: String,
+    pub digest: String,
+    pub size: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct TaskFinished {
+    pub task_id: String,
+    pub request_id: String,
+    pub envelope_id: String,
+    pub terminal_line: Option<String>,
+    pub exit_code: i32,
+    pub result_head: String,
+    pub meta: Option<Value>,
+    pub session_digest: String,
+    pub elapsed_ms: u64,
+    pub artifacts: Vec<ResultArtifact>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct TaskCancelled {
+    pub task_id: String,
+    pub request_id: String,
+    pub partial_artifacts: Vec<ResultArtifact>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TaskAck {
+    pub task_id: String,
+    pub request_id: String,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TaskCancel {
+    pub task_id: String,
+    pub request_id: String,
+    pub reason: String,
+    pub sig: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct UploadGrant {
+    pub task_id: String,
+    pub request_id: String,
+    pub artifacts: Vec<UploadArtifactGrant>,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct UploadArtifactGrant {
+    pub role: String,
+    pub url: String,
+    pub token: String,
+    pub expires_at: i64,
+    pub digest: String,
+}
+
+impl std::fmt::Debug for UploadArtifactGrant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UploadArtifactGrant")
+            .field("role", &self.role)
+            .field("url", &self.url)
+            .field("token", &"<redacted>")
+            .field("expires_at", &self.expires_at)
+            .field("digest", &self.digest)
+            .finish()
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ArtifactUploaded {
+    pub task_id: String,
+    pub role: String,
+    pub digest: String,
+    pub status: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_redacts_grant_tokens_and_credentials() {
+        let grant = ArtifactGrant {
+            role: "rungvx".into(),
+            name: "rungvx.exe".into(),
+            url: "https://example/x".into(),
+            token: "top-secret-token".into(),
+            expires_at: 1,
+            digest: "sha256:x".into(),
+            size: 1,
+        };
+        assert!(!format!("{grant:?}").contains("top-secret-token"));
+        let credential = ModelCredential {
+            api_key_env: "K".into(),
+            value: "model-secret".into(),
+            expires_at: 1,
+        };
+        assert!(!format!("{credential:?}").contains("model-secret"));
+    }
+
+    #[test]
+    fn hello_ack_round_trips() {
+        let ack = HelloAck {
+            session_id: "s".into(),
+            conn_id: "c".into(),
+            scheduler_pub: "00".into(),
+            task_pub: "11".into(),
+            model: Value::Null,
+            backend_policy: Value::Null,
+            server_ts: 12,
+        };
+        let value = serde_json::to_value(&ack).unwrap();
+        assert_eq!(serde_json::from_value::<HelloAck>(value).unwrap(), ack);
+    }
+}

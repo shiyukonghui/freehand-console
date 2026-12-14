@@ -1,6 +1,13 @@
 [workspace]
 resolver = "2"
-members = ["crates/core", "crates/task", "crates/gateway", "crates/app"]
+members = [
+    "crates/core",
+    "crates/task",
+    "crates/protocol",
+    "crates/gateway",
+    "crates/node",
+    "crates/cli",
+]
 
 [workspace.package]
 version = "0.1.0"
@@ -17,6 +24,18 @@ getrandom = "0.4"
 fh-core = { path = "crates/core" }
 fh-task = { path = "crates/task" }
 fh-gateway = { path = "crates/gateway" }
+fh-protocol = { path = "crates/protocol" }
+fh-node = { path = "crates/node" }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "time", "macros"] }
-eframe = "0.38"
+sha2 = "0.10"
+base64 = "0.22"
+url = "2"
+zeroize = "1"
+libc = "0.2"
+futures-util = "0.3"
+tokio-tungstenite = { version = "0.26", default-features = false, features = ["connect", "handshake", "rustls-tls-native-roots"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "stream"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
+tempfile = "3"
 openshell-sdk = { path = "../openshell/crates/openshell-sdk" }

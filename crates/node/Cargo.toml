@@ -1,0 +1,32 @@
+[package]
+name = "fh-node"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+fh-core.workspace = true
+fh-task.workspace = true
+fh-gateway.workspace = true
+fh-protocol.workspace = true
+base64.workspace = true
+ed25519-dalek.workspace = true
+futures-util.workspace = true
+getrandom.workspace = true
+hex.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+rustls-native-certs.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio = { workspace = true, features = ["net", "io-util", "signal", "process", "fs"] }
+tokio-tungstenite.workspace = true
+url.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+rcgen = "0.14"
+tempfile.workspace = true
+tokio-rustls = "0.26"
