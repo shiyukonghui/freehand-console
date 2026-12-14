@@ -3,7 +3,7 @@
 //! a one-shot gvx run whose session is bind-mounted to the host.
 
 use crate::{GatewayBackend, HealthSnapshot, TaskRun};
-use fh_core::{CreateSandboxRequest, SandboxInfo};
+use fh_core::{CreateSandboxRequest, ImageInfo, SandboxInfo};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::future::Future;
@@ -227,6 +227,8 @@ struct SandboxState {
     phase: String,
     command: Vec<String>,
     session_dir: String,
+    #[serde(default)]
+    image: String,
 }
 
 /// Drives sandboxes and tasks through rungvx without OpenShell.
@@ -305,16 +307,22 @@ impl GvxBackend {
 
     fn long_lived_args(
         config: &GvxConfig,
+        image: &str,
         session: &Path,
         command: &[String],
     ) -> Result<Vec<String>, String> {
-        if config.image.is_empty() {
+        let image = if image.is_empty() {
+            &config.image
+        } else {
+            image
+        };
+        if image.is_empty() {
             return Err("GVX_IMAGE is not configured".to_owned());
         }
         let mut argv = vec![
             "run".to_owned(),
             "-image".to_owned(),
-            config.image.clone(),
+            image.to_owned(),
             "-pull".to_owned(),
             "never".to_owned(),
             "-control-socket".to_owned(),
@@ -342,7 +350,7 @@ impl GvxBackend {
         std::fs::create_dir_all(&session).map_err(|e| format!("create session: {e}"))?;
         let request = SpawnRequest {
             program: config.rungvx.clone(),
-            args: Self::long_lived_args(config, &session, &state.command)?,
+            args: Self::long_lived_args(config, &state.image, &session, &state.command)?,
             env: Vec::new(),
             cwd: None,
             stdin: None,
@@ -352,6 +360,104 @@ impl GvxBackend {
     }
 }
 
+/// Read one file out of a POSIX tar archive without an external crate.
+fn tar_file(bytes: &[u8], wanted: &str) -> Option<Vec<u8>> {
+    let mut offset = 0usize;
+    while offset + 512 <= bytes.len() {
+        let header = &bytes[offset..offset + 512];
+        if header.iter().all(|b| *b == 0) {
+            break;
+        }
+        let name = std::str::from_utf8(&header[0..100])
+            .ok()?
+            .trim_end_matches('\0');
+        let size_field = std::str::from_utf8(&header[124..136]).ok()?;
+        let digits = size_field
+            .trim_matches(|c| c == '\0' || c == ' ')
+            .trim_start_matches('0');
+        let size = usize::from_str_radix(digits, 8).unwrap_or(0);
+        let start = offset + 512;
+        let end = start + size;
+        if end > bytes.len() {
+            break;
+        }
+        if name == wanted || name.ends_with(&format!("/{wanted}")) {
+            return Some(bytes[start..end].to_vec());
+        }
+        offset = start + ((size + 511) / 512) * 512;
+    }
+    None
+}
+
+fn human_size(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.2} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else {
+        format!("{} B", bytes)
+    }
+}
+
+fn age_label(modified: std::time::SystemTime) -> String {
+    let secs = modified.elapsed().unwrap_or_default().as_secs();
+    if secs < 3600 {
+        "just now".to_owned()
+    } else if secs < 86400 {
+        format!("{} hours ago", secs / 3600)
+    } else if secs < 86400 * 30 {
+        format!("{} days ago", secs / 86400)
+    } else {
+        format!("{} months ago", secs / (86400 * 30))
+    }
+}
+
+/// Build one Images row from a local OCI tar (docker-save layout).
+fn image_info_from_tar(path: &Path) -> Result<ImageInfo, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let manifest = tar_file(&bytes, "manifest.json").ok_or("no manifest.json")?;
+    let value: serde_json::Value =
+        serde_json::from_slice(&manifest).map_err(|e| format!("manifest: {e}"))?;
+    let first = value
+        .as_array()
+        .and_then(|a| a.first())
+        .ok_or("empty manifest")?;
+    let full_tag = first
+        .get("RepoTags")
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.first())
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let config = first.get("Config").and_then(|v| v.as_str()).unwrap_or("");
+    let (name, tag) = match full_tag.rsplit_once(':') {
+        Some((n, t)) if !t.contains('/') => (n.to_owned(), t.to_owned()),
+        _ => (
+            path.file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("unknown")
+                .to_owned(),
+            "local".to_owned(),
+        ),
+    };
+    let id = config
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .trim_start_matches("sha256:")
+        .chars()
+        .take(12)
+        .collect::<String>();
+    let meta = std::fs::metadata(path).map_err(|e| format!("stat: {e}"))?;
+    Ok(ImageInfo {
+        name,
+        tag,
+        id,
+        created: meta
+            .modified()
+            .map(age_label)
+            .unwrap_or_else(|_| "unknown".to_owned()),
+        size: human_size(meta.len()),
+        source: path.to_string_lossy().into_owned(),
+    })
+}
 impl GatewayBackend for GvxBackend {
     fn health(&mut self) -> BoxFuture<'_, Result<HealthSnapshot, String>> {
         Box::pin(async move {
@@ -369,6 +475,30 @@ impl GatewayBackend for GvxBackend {
                 version,
                 status: "gvx".to_owned(),
             })
+        })
+    }
+
+    fn list_images(&mut self) -> BoxFuture<'_, Result<Vec<ImageInfo>, String>> {
+        Box::pin(async move {
+            let dir = PathBuf::from(&self.config.image)
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from("."));
+            let mut out = Vec::new();
+            if let Ok(rd) = std::fs::read_dir(&dir) {
+                for entry in rd.flatten() {
+                    let path = entry.path();
+                    if !matches!(path.extension().and_then(|e| e.to_str()), Some("tar")) {
+                        continue;
+                    }
+                    if let Ok(info) = image_info_from_tar(&path) {
+                        out.push(info);
+                    }
+                }
+            }
+            out.sort_by(|a, b| a.name.cmp(&b.name));
+            Ok(out)
         })
     }
 
@@ -401,6 +531,11 @@ impl GatewayBackend for GvxBackend {
             }
             let session = self.session_dir(&request.name);
             let command = request.command_args();
+            let image = if Path::new(&request.image).is_file() {
+                request.image.clone()
+            } else {
+                String::new()
+            };
             let state = SandboxState {
                 id: uuid_like(&request.name),
                 name: request.name,
@@ -408,6 +543,7 @@ impl GatewayBackend for GvxBackend {
                 phase: "Provisioning".to_owned(),
                 command,
                 session_dir: session.display().to_string(),
+                image,
             };
             let pid = Self::launch(&self.config, self.runner.as_ref(), &state)?;
             let state = SandboxState {
@@ -509,7 +645,14 @@ impl GatewayBackend for GvxBackend {
             if state.pid.is_none() {
                 return Err(format!("sandbox {sandbox} is stopped"));
             }
-            if self.config.image.is_empty() {
+            // Honour the image selected when the sandbox was created; the global
+            // config image is only a fallback for sandboxes with no pinned image.
+            let image = if state.image.is_empty() {
+                self.config.image.clone()
+            } else {
+                state.image.clone()
+            };
+            if image.is_empty() {
                 return Err("GVX_IMAGE is not configured".to_owned());
             }
             if self.config.binary.is_empty() {
@@ -531,7 +674,7 @@ impl GatewayBackend for GvxBackend {
             let mut args = vec![
                 "run".to_owned(),
                 "-image".to_owned(),
-                self.config.image.clone(),
+                image,
                 "-pull".to_owned(),
                 "never".to_owned(),
                 "-bin".to_owned(),
@@ -670,6 +813,29 @@ mod tests {
         }
     }
 
+    #[test]
+    fn image_info_from_tar_reads_docker_save_manifest() {
+        let body =
+            r#"[{"Config":"blobs/sha256/abcdef1234567890","RepoTags":["demo:1.2"],"Layers":[]}]"#;
+        let mut bytes = vec![0u8; 512];
+        bytes[0..13].copy_from_slice(b"manifest.json");
+        let size = format!("{:012o}", body.len());
+        bytes[124..136].copy_from_slice(size.as_bytes());
+        bytes.extend_from_slice(body.as_bytes());
+        bytes.resize(bytes.len() + (512 - body.len() % 512) % 512, 0);
+        bytes.extend_from_slice(&[0u8; 1024]);
+        let dir = std::env::temp_dir().join(format!("fh-gvx-image-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("demo.tar");
+        std::fs::write(&path, &bytes).unwrap();
+        let info = image_info_from_tar(&path).unwrap();
+        assert_eq!(info.name, "demo");
+        assert_eq!(info.tag, "1.2");
+        assert_eq!(info.id, "abcdef123456");
+        assert_eq!(info.source, path.to_string_lossy());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn create_list_stop_start_delete_are_idempotent() {
         let root = std::env::temp_dir().join(format!("fh-gvx-test-{}", std::process::id()));
@@ -725,6 +891,68 @@ mod tests {
         unsafe {
             std::env::remove_var("TOKENPLUS_API_KEY");
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn task_uses_sandbox_image_with_global_fallback() {
+        let root = std::env::temp_dir().join(format!("fh-gvx-task-image-{}", std::process::id()));
+        let runner = FakeRunner::default();
+        let state = Arc::clone(&runner.0);
+        // No env keys: this test must not race other tests over process-wide env vars.
+        let mut cfg = config(&root);
+        cfg.env_keys.clear();
+        let mut backend = GvxBackend::with_runner(cfg, Box::new(runner));
+        std::fs::create_dir_all(&root).unwrap();
+
+        // A sandbox created on image X must run its tasks on X, not the global Y.
+        let image_x = root.join("model-x.tar");
+        std::fs::write(&image_x, b"oci").unwrap();
+        let mut req = request("on-x");
+        req.image = image_x.display().to_string();
+        backend.create(req).await.unwrap();
+        backend
+            .run_task(
+                "on-x".to_owned(),
+                root.join("task-x").display().to_string(),
+                "pubkey".to_owned(),
+                "{\"kind\":\"task\"}".to_owned(),
+                "req".to_owned(),
+            )
+            .await
+            .unwrap();
+        let captures = state.lock().unwrap().captures.clone();
+        let task = captures.last().unwrap();
+        let image_arg = task
+            .args
+            .iter()
+            .position(|a| a == "-image")
+            .and_then(|i| task.args.get(i + 1))
+            .expect("-image argument");
+        assert_eq!(image_arg, &image_x.display().to_string());
+
+        // With no per-sandbox image, the global config image is the fallback.
+        backend.create(request("on-global")).await.unwrap();
+        backend
+            .run_task(
+                "on-global".to_owned(),
+                root.join("task-global").display().to_string(),
+                "pubkey".to_owned(),
+                "{\"kind\":\"task\"}".to_owned(),
+                "req".to_owned(),
+            )
+            .await
+            .unwrap();
+        let captures = state.lock().unwrap().captures.clone();
+        let task = captures.last().unwrap();
+        let image_arg = task
+            .args
+            .iter()
+            .position(|a| a == "-image")
+            .and_then(|i| task.args.get(i + 1))
+            .expect("-image argument");
+        assert_eq!(image_arg, "guest.tar");
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

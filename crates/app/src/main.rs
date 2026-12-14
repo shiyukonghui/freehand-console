@@ -1,9 +1,20 @@
 use eframe::egui;
-use fh_core::{Command, Event, GatewayConfig, SandboxInfo, TaskSettings};
+use fh_core::{
+    Command, CreateSandboxRequest, Event, GatewayConfig, ImageInfo, SandboxInfo, TaskSettings,
+};
 use fh_gateway::GatewayHandle;
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum View { Containers, Images, Volumes }
+enum View {
+    Containers,
+    Images,
+    Volumes,
+}
+
+/// Ignore repeated start/stop clicks within this window (one command at a time).
+const TOGGLE_COOLDOWN: Duration = Duration::from_millis(900);
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
@@ -34,6 +45,11 @@ struct ConsoleApp {
     logs: Vec<String>,
     task_for: Option<String>,
     task_text: String,
+    images: Vec<ImageInfo>,
+    image_selected: Option<String>,
+    image_default: Option<String>,
+    /// Last start/stop toggle per sandbox, for click debouncing.
+    last_toggle: HashMap<String, Instant>,
 }
 
 impl ConsoleApp {
@@ -54,6 +70,10 @@ impl ConsoleApp {
             logs: Vec::new(),
             task_for: None,
             task_text: String::new(),
+            images: Vec::new(),
+            image_selected: None,
+            image_default: None,
+            last_toggle: HashMap::new(),
         }
     }
 
@@ -82,6 +102,9 @@ impl ConsoleApp {
             let button = egui::Button::new(egui::RichText::new(label).size(15.0)).fill(fill);
             if ui.add_sized([196.0, 36.0], button).clicked() {
                 self.view = view;
+                if view == View::Images {
+                    self.gateway.post(Command::ListImages);
+                }
             }
         }
     }
@@ -99,9 +122,18 @@ impl ConsoleApp {
         let selected = self.selected.clone();
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.add_sized([180.0, 20.0], egui::Label::new(egui::RichText::new("Name").strong().size(14.0)));
-                ui.add_sized([90.0, 20.0], egui::Label::new(egui::RichText::new("Phase").strong().size(14.0)));
-                ui.add_sized([100.0, 20.0], egui::Label::new(egui::RichText::new("Workspace").strong().size(14.0)));
+                ui.add_sized(
+                    [180.0, 20.0],
+                    egui::Label::new(egui::RichText::new("Name").strong().size(14.0)),
+                );
+                ui.add_sized(
+                    [90.0, 20.0],
+                    egui::Label::new(egui::RichText::new("Phase").strong().size(14.0)),
+                );
+                ui.add_sized(
+                    [100.0, 20.0],
+                    egui::Label::new(egui::RichText::new("Workspace").strong().size(14.0)),
+                );
                 ui.label(egui::RichText::new("Actions").strong().size(14.0));
             });
             ui.separator();
@@ -117,20 +149,55 @@ impl ConsoleApp {
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             let name = egui::RichText::new(&sandbox.name).size(17.0);
-                            if ui.selectable_label(
-                                selected.as_deref() == Some(sandbox.name.as_str()), name,
-                            ).clicked() {
+                            if ui
+                                .selectable_label(
+                                    selected.as_deref() == Some(sandbox.name.as_str()),
+                                    name,
+                                )
+                                .clicked()
+                            {
                                 self.selected = Some(sandbox.name.clone());
                             }
-                            ui.add_sized([90.0, 28.0], egui::Label::new(
-                                egui::RichText::new(&sandbox.phase).size(15.0)));
-                            ui.add_sized([100.0, 28.0], egui::Label::new(
-                                egui::RichText::new(&sandbox.workspace).size(15.0)));
-                            if ui.button("▶").on_hover_text("Start").clicked() {
-                                self.gateway.post(Command::StartSandbox(sandbox.name.clone()));
-                            }
-                            if ui.button("■").on_hover_text("Stop").clicked() {
-                                self.gateway.post(Command::StopSandbox(sandbox.name.clone()));
+                            ui.add_sized(
+                                [90.0, 28.0],
+                                egui::Label::new(egui::RichText::new(&sandbox.phase).size(15.0)),
+                            );
+                            ui.add_sized(
+                                [100.0, 28.0],
+                                egui::Label::new(
+                                    egui::RichText::new(&sandbox.workspace).size(15.0),
+                                ),
+                            );
+                            let running = sandbox.phase == "Ready";
+                            let now = Instant::now();
+                            let cooling = self.last_toggle.get(&sandbox.name).is_some_and(|last| {
+                                now.saturating_duration_since(*last) < TOGGLE_COOLDOWN
+                            });
+                            let (icon, hover) = if cooling {
+                                ("◌", "Please wait…")
+                            } else if running {
+                                ("■", "Stop")
+                            } else {
+                                ("▶", "Start")
+                            };
+                            if ui
+                                .button(
+                                    egui::RichText::new(icon)
+                                        .color(egui::Color32::from_rgb(43, 105, 255)),
+                                )
+                                .on_hover_text(hover)
+                                .clicked()
+                                && !cooling
+                            {
+                                self.last_toggle.insert(sandbox.name.clone(), now);
+                                ui.ctx().request_repaint_after(TOGGLE_COOLDOWN);
+                                if running {
+                                    self.gateway
+                                        .post(Command::StopSandbox(sandbox.name.clone()));
+                                } else {
+                                    self.gateway
+                                        .post(Command::StartSandbox(sandbox.name.clone()));
+                                }
                             }
                             if ui.button("☰").on_hover_text("View logs").clicked() {
                                 self.logs.clear();
@@ -142,7 +209,121 @@ impl ConsoleApp {
                                 self.task_text.clear();
                             }
                             if ui.button("✕").on_hover_text("Delete").clicked() {
-                                self.gateway.post(Command::DeleteSandbox(sandbox.name.clone()));
+                                self.gateway
+                                    .post(Command::DeleteSandbox(sandbox.name.clone()));
+                            }
+                        });
+                    });
+            }
+        });
+    }
+
+    fn images_list(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.heading("Images");
+            ui.add_space(ui.available_width() - 40.0);
+            if ui.button("⟳").on_hover_text("Refresh images").clicked() {
+                self.gateway.post(Command::ListImages);
+            }
+        });
+        ui.separator();
+        let images = self.images.clone();
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.add_sized([22.0, 20.0], egui::Label::new(""));
+                ui.add_sized([22.0, 20.0], egui::Label::new(""));
+                ui.add_sized(
+                    [210.0, 20.0],
+                    egui::Label::new(egui::RichText::new("REPOSITORY").strong().size(13.0)),
+                );
+                ui.add_sized(
+                    [70.0, 20.0],
+                    egui::Label::new(egui::RichText::new("TAG").strong().size(13.0)),
+                );
+                ui.add_sized(
+                    [130.0, 20.0],
+                    egui::Label::new(egui::RichText::new("IMAGE ID").strong().size(13.0)),
+                );
+                ui.add_sized(
+                    [100.0, 20.0],
+                    egui::Label::new(egui::RichText::new("CREATED").strong().size(13.0)),
+                );
+                ui.add_sized(
+                    [80.0, 20.0],
+                    egui::Label::new(egui::RichText::new("SIZE").strong().size(13.0)),
+                );
+            });
+            ui.separator();
+            for image in &images {
+                let selected = self.image_selected.as_deref() == Some(image.name.as_str());
+                let default = self.image_default.as_deref() == Some(image.name.as_str());
+                egui::Frame::new()
+                    .fill(if selected {
+                        ui.visuals().selection.bg_fill
+                    } else {
+                        ui.visuals().faint_bg_color
+                    })
+                    .inner_margin(egui::Margin::symmetric(4, 3))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let mut checked = selected;
+                            if ui.checkbox(&mut checked, "").clicked() {
+                                self.image_selected = if checked {
+                                    Some(image.name.clone())
+                                } else {
+                                    None
+                                };
+                            }
+                            if ui.add(egui::RadioButton::new(default, "")).clicked() {
+                                self.image_default = Some(image.name.clone());
+                            }
+                            ui.add_sized(
+                                [210.0, 22.0],
+                                egui::Label::new(egui::RichText::new(&image.name).size(14.0)),
+                            );
+                            ui.add_sized(
+                                [70.0, 22.0],
+                                egui::Label::new(egui::RichText::new(&image.tag).size(14.0)),
+                            );
+                            ui.add_sized(
+                                [130.0, 22.0],
+                                egui::Label::new(
+                                    egui::RichText::new(&image.id).monospace().size(13.0),
+                                ),
+                            );
+                            ui.add_sized(
+                                [100.0, 22.0],
+                                egui::Label::new(egui::RichText::new(&image.created).size(14.0)),
+                            );
+                            ui.add_sized(
+                                [80.0, 22.0],
+                                egui::Label::new(egui::RichText::new(&image.size).size(14.0)),
+                            );
+                            if ui
+                                .button("▶")
+                                .on_hover_text("Run container from image")
+                                .clicked()
+                            {
+                                self.gateway
+                                    .post(Command::CreateSandbox(CreateSandboxRequest {
+                                        name: format!(
+                                            "{}-{}",
+                                            image.name.replace('/', "-"),
+                                            image.tag
+                                        ),
+                                        image: image.source.clone(),
+                                        command: "sleep infinity".to_owned(),
+                                    }));
+                            }
+                            if ui.button("⋮").on_hover_text("More actions").clicked() {
+                                self.image_selected = Some(image.name.clone());
+                            }
+                            if ui.button("🗑").on_hover_text("Remove image").clicked() {
+                                self.images.retain(|item| item.name != image.name);
+                                if self.image_selected.as_deref() == Some(image.name.as_str()) {
+                                    self.image_selected = None;
+                                }
+                                self.notice = Some(format!("removed {}", image.name));
                             }
                         });
                     });
@@ -158,7 +339,9 @@ impl ConsoleApp {
     }
 
     fn task_window(&mut self, ctx: &egui::Context) {
-        let Some(name) = self.task_for.clone() else { return; };
+        let Some(name) = self.task_for.clone() else {
+            return;
+        };
         let mut open = true;
         egui::Window::new(format!("Run task: {name}"))
             .open(&mut open)
@@ -179,11 +362,15 @@ impl ConsoleApp {
                     }
                 }
             });
-        if !open { self.task_for = None; }
+        if !open {
+            self.task_for = None;
+        }
     }
 
     fn logs_window(&mut self, ctx: &egui::Context) {
-        let Some(name) = self.logs_for.clone() else { return; };
+        let Some(name) = self.logs_for.clone() else {
+            return;
+        };
         let mut open = true;
         egui::Window::new(format!("Logs: {name}"))
             .open(&mut open)
@@ -196,9 +383,13 @@ impl ConsoleApp {
                 });
                 ui.separator();
                 let logs = self.logs.clone();
-                egui::ScrollArea::vertical().stick_to_bottom(true).show(ui, |ui| {
-                    for line in &logs { ui.monospace(line); }
-                });
+                egui::ScrollArea::vertical()
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        for line in &logs {
+                            ui.monospace(line);
+                        }
+                    });
             });
         if !open {
             self.gateway.post(Command::StopLogs);
@@ -220,23 +411,45 @@ impl eframe::App for ConsoleApp {
                 }
                 Event::Sandboxes(list) => {
                     if let Some(selected) = &self.selected {
-                        if !list.iter().any(|item| &item.name == selected) { self.selected = None; }
+                        if !list.iter().any(|item| &item.name == selected) {
+                            self.selected = None;
+                        }
                     }
                     self.sandboxes = list;
                 }
-                Event::Notice(text) => { self.notice = Some(text); self.error = None; }
-                Event::Log { name, level, message } => {
-                    if self.logs.len() > 500 { self.logs.drain(..self.logs.len() - 500); }
+                Event::Images(list) => {
+                    if let Some(selected) = &self.image_selected {
+                        if !list.iter().any(|item| &item.name == selected) {
+                            self.image_selected = None;
+                        }
+                    }
+                    self.images = list;
+                }
+                Event::Notice(text) => {
+                    self.notice = Some(text);
+                    self.error = None;
+                }
+                Event::Log {
+                    name,
+                    level,
+                    message,
+                } => {
+                    if self.logs.len() > 500 {
+                        self.logs.drain(..self.logs.len() - 500);
+                    }
                     self.logs.push(format!("[{name} {level}] {message}"));
                 }
                 Event::LogEnded { name, reason } => {
                     self.logs.push(format!("[{name} log ended] {reason}"));
-                    if self.logs_for.as_deref() == Some(name.as_str()) { self.logs_for = None; }
+                    if self.logs_for.as_deref() == Some(name.as_str()) {
+                        self.logs_for = None;
+                    }
                 }
                 Event::TaskStarted { .. } => {}
                 Event::TaskFinished(outcome) => {
                     if outcome.status == "done" {
-                        self.notice = Some(format!("task {} done: {}", outcome.id, outcome.summary));
+                        self.notice =
+                            Some(format!("task {} done: {}", outcome.id, outcome.summary));
                         self.error = None;
                     } else {
                         self.error = Some(if outcome.detail.is_empty() {
@@ -249,7 +462,9 @@ impl eframe::App for ConsoleApp {
                 Event::Error(message) => self.error = Some(message),
             }
         });
-        if changed { ctx.request_repaint(); }
+        if changed {
+            ctx.request_repaint();
+        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -273,8 +488,7 @@ impl eframe::App for ConsoleApp {
             ui.set_min_width(640.0);
             match self.view {
                 View::Containers => self.containers_list(ui),
-                View::Images => self.placeholder_list(ui, "Images",
-                    "OpenShell gateway exposes no image list API; images are placeholders for now."),
+                View::Images => self.images_list(ui),
                 View::Volumes => self.placeholder_list(ui, "Volumes",
                     "OpenShell gateway exposes no volume list API; volumes are placeholders for now."),
             }

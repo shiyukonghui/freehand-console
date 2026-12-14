@@ -51,6 +51,17 @@ pub struct SandboxInfo {
     pub id: String,
 }
 
+/// One row in the Images list. `source` is the local OCI tar used by gvx.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImageInfo {
+    pub name: String,
+    pub tag: String,
+    pub id: String,
+    pub created: String,
+    pub size: String,
+    pub source: String,
+}
+
 /// User input for creating a sandbox. Command is split on whitespace into argv.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CreateSandboxRequest {
@@ -100,7 +111,9 @@ impl TaskSettings {
                 .unwrap_or_else(|_| std::path::PathBuf::from("ledger")),
             binary: std::env::var("FH_TASK_BINARY")
                 .unwrap_or_else(|_| "/sandbox/freehand-mbt.exe".to_owned()),
-            session: std::env::var("FH_TASK_SESSION").ok().filter(|s| !s.is_empty()),
+            session: std::env::var("FH_TASK_SESSION")
+                .ok()
+                .filter(|s| !s.is_empty()),
             idle_timeout_ms: std::env::var("FH_IDLE_TIMEOUT_MS")
                 .ok()
                 .and_then(|value| value.parse().ok())
@@ -130,6 +143,7 @@ pub struct TaskOutcome {
 pub enum Command {
     RefreshHealth,
     ListSandboxes,
+    ListImages,
     CreateSandbox(CreateSandboxRequest),
     DeleteSandbox(String),
     StopSandbox(String),
@@ -143,12 +157,25 @@ pub enum Command {
 /// actor -> UI. Error and notice strings never contain credentials.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
-    Health { version: String, status: String },
+    Health {
+        version: String,
+        status: String,
+    },
     Sandboxes(Vec<SandboxInfo>),
+    Images(Vec<ImageInfo>),
     Notice(String),
-    Log { name: String, level: String, message: String },
-    LogEnded { name: String, reason: String },
-    TaskStarted { id: String },
+    Log {
+        name: String,
+        level: String,
+        message: String,
+    },
+    LogEnded {
+        name: String,
+        reason: String,
+    },
+    TaskStarted {
+        id: String,
+    },
     TaskFinished(TaskOutcome),
     Error(String),
 }
@@ -190,7 +217,10 @@ mod tests {
             idle_timeout_ms: 0,
         };
         let text = format!("{:?}", settings);
-        assert!(!text.contains("0123456789abcdef"), "seed leaked in Debug: {text}");
+        assert!(
+            !text.contains("0123456789abcdef"),
+            "seed leaked in Debug: {text}"
+        );
         assert!(text.contains("<redacted>"));
     }
 

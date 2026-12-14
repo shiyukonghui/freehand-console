@@ -26,7 +26,7 @@ async fn gvx_only_create_list_stop_start_delete_with_real_rungvx() {
     let sessions = PathBuf::from(session_root).join(format!("fh-e2e-{}", std::process::id()));
     let config = GvxConfig {
         rungvx,
-        image,
+        image: image.clone(),
         binary: String::new(),
         sessions: sessions.clone(),
         template: None,
@@ -34,6 +34,23 @@ async fn gvx_only_create_list_stop_start_delete_with_real_rungvx() {
         host_ca_certs: false,
     };
     let mut backend = GvxBackend::new(config);
+
+    let images = backend.list_images().await.expect("list_images");
+    assert!(
+        !images.is_empty(),
+        "no OCI tars discovered next to GVX_IMAGE"
+    );
+    assert!(
+        images.iter().any(|i| i.source == image),
+        "configured tar missing from list"
+    );
+    assert!(
+        images
+            .iter()
+            .any(|i| i.name == "fmbprobe" && i.tag == "latest"),
+        "manifest not parsed"
+    );
+    eprintln!("IMAGES {:?}", images);
 
     let health = backend.health().await.expect("health");
     assert!(

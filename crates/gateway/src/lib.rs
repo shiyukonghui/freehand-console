@@ -3,8 +3,8 @@
 pub mod gvx;
 
 use fh_core::{
-    Command, CreateSandboxRequest, Event, GatewayConfig, SandboxInfo, TaskOutcome, TaskSettings,
-    TaskSubmit,
+    Command, CreateSandboxRequest, Event, GatewayConfig, ImageInfo, SandboxInfo, TaskOutcome,
+    TaskSettings, TaskSubmit,
 };
 use fh_task::{
     Crosscheck, Ledger, TaskSigner, TerminalRecord, crosscheck, fresh_id_nonce, fresh_request_id,
@@ -40,6 +40,9 @@ pub struct TaskRun {
 pub trait GatewayBackend: Send {
     fn health(&mut self) -> BoxFuture<'_, Result<HealthSnapshot, String>>;
     fn list(&mut self) -> BoxFuture<'_, Result<Vec<SandboxInfo>, String>>;
+    /// Local OCI tars available to the compute driver (gvx). The SDK backend
+    /// has no image API and returns an empty list.
+    fn list_images(&mut self) -> BoxFuture<'_, Result<Vec<ImageInfo>, String>>;
     fn create(&mut self, request: CreateSandboxRequest) -> BoxFuture<'_, Result<(), String>>;
     fn delete(&mut self, name: String) -> BoxFuture<'_, Result<(), String>>;
     /// Stop/start preserve the sandbox and its filesystem. Used for idle
@@ -134,6 +137,10 @@ impl GatewayBackend for SdkBackend {
                 })
                 .collect())
         })
+    }
+
+    fn list_images(&mut self) -> BoxFuture<'_, Result<Vec<ImageInfo>, String>> {
+        Box::pin(async { Ok(Vec::new()) })
     }
 
     fn create(&mut self, request: CreateSandboxRequest) -> BoxFuture<'_, Result<(), String>> {
@@ -409,6 +416,7 @@ pub async fn run_actor<B: GatewayBackend>(
         match command {
             Command::RefreshHealth => emit_health(&events, &mut backend).await,
             Command::ListSandboxes => refresh_list(&events, &mut backend).await,
+            Command::ListImages => refresh_images(&events, &mut backend).await,
             Command::CreateSandbox(request) => {
                 let name = request.name.clone();
                 match backend.create(request).await {
@@ -482,6 +490,14 @@ pub async fn run_actor<B: GatewayBackend>(
     if let Some(task) = log_task {
         task.abort();
     }
+}
+
+async fn refresh_images<B: GatewayBackend>(events: &Sender<Event>, backend: &mut B) {
+    let event = match backend.list_images().await {
+        Ok(images) => Event::Images(images),
+        Err(message) => Event::Error(message),
+    };
+    let _ = events.send(event);
 }
 
 async fn auto_stop_idle<B: GatewayBackend>(
@@ -711,6 +727,9 @@ mod tests {
                 }])
             })
         }
+        fn list_images(&mut self) -> BoxFuture<'_, Result<Vec<ImageInfo>, String>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
         fn create(&mut self, request: CreateSandboxRequest) -> BoxFuture<'_, Result<(), String>> {
             Box::pin(async move {
                 assert!(!request.name.is_empty());
@@ -787,6 +806,9 @@ mod tests {
         }
         fn list(&mut self) -> BoxFuture<'_, Result<Vec<SandboxInfo>, String>> {
             self.inner.list()
+        }
+        fn list_images(&mut self) -> BoxFuture<'_, Result<Vec<ImageInfo>, String>> {
+            self.inner.list_images()
         }
         fn create(&mut self, r: CreateSandboxRequest) -> BoxFuture<'_, Result<(), String>> {
             self.inner.create(r)
