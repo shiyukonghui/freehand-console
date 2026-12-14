@@ -1,20 +1,26 @@
 //! Tokio actor owning the single OpenShell client. The UI never touches async.
 
-use fh_core::{Command, CreateSandboxRequest, Event, GatewayConfig, SandboxInfo, TaskOutcome, TaskSettings, TaskSubmit};
+pub mod gvx;
+
+use fh_core::{
+    Command, CreateSandboxRequest, Event, GatewayConfig, SandboxInfo, TaskOutcome, TaskSettings,
+    TaskSubmit,
+};
 use fh_task::{
-    crosscheck, fresh_id_nonce, fresh_request_id, Crosscheck, Ledger, TaskSigner, TerminalRecord,
+    Crosscheck, Ledger, TaskSigner, TerminalRecord, crosscheck, fresh_id_nonce, fresh_request_id,
 };
 use futures::StreamExt;
+use openshell_sdk::ExecOptions;
 use openshell_sdk::{
-    ClientConfig, DeleteOptions, ListOptions, OpenShellClient, SandboxSpec, WatchEvent, WatchOptions,
+    ClientConfig, DeleteOptions, ListOptions, OpenShellClient, SandboxSpec, WatchEvent,
+    WatchOptions,
 };
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::Duration;
-use openshell_sdk::ExecOptions;
 use std::thread::JoinHandle as ThreadHandle;
+use std::time::Duration;
 use tokio::task::JoinHandle as TaskHandle;
 type ActorThread = ThreadHandle<()>;
 type LogTask = TaskHandle<()>;
@@ -257,8 +263,10 @@ impl GatewayBackend for SdkBackend {
                 .map_err(|e| format!("task exec failed: {e}"))?;
             let stdout = String::from_utf8_lossy(&run.stdout);
             let terminal_line = stdout.lines().next().map(str::to_owned);
-            let result_head = read_first_line(client, &sandbox, &format!("{session}/log/result.md")).await?;
-            let meta_body = read_first_line(client, &sandbox, &format!("{session}/.state/meta.json")).await?;
+            let result_head =
+                read_first_line(client, &sandbox, &format!("{session}/log/result.md")).await?;
+            let meta_body =
+                read_first_line(client, &sandbox, &format!("{session}/.state/meta.json")).await?;
             let meta = if meta_body.is_empty() {
                 None
             } else {
@@ -310,7 +318,21 @@ impl GatewayHandle {
                 .build()
                 .expect("build tokio runtime");
             let binary = settings.binary.clone();
-            runtime.block_on(run_actor(SdkBackend::new(config, binary), settings, cmd_rx, evt_tx));
+            if std::env::var("FH_BACKEND").ok().as_deref() == Some("gvx") {
+                runtime.block_on(run_actor(
+                    gvx::GvxBackend::new(gvx::GvxConfig::from_env()),
+                    settings,
+                    cmd_rx,
+                    evt_tx,
+                ));
+            } else {
+                runtime.block_on(run_actor(
+                    SdkBackend::new(config, binary),
+                    settings,
+                    cmd_rx,
+                    evt_tx,
+                ));
+            }
         });
         Self {
             commands,
@@ -368,12 +390,21 @@ pub async fn run_actor<B: GatewayBackend>(
                 Ok(Some(command)) => command,
                 Ok(None) => break,
                 Err(_) => {
-                    auto_stop_idle(&events, &mut backend, &mut last_used, settings.idle_timeout_ms).await;
+                    auto_stop_idle(
+                        &events,
+                        &mut backend,
+                        &mut last_used,
+                        settings.idle_timeout_ms,
+                    )
+                    .await;
                     continue;
                 }
             }
         } else {
-            match commands.recv().await { Some(command) => command, None => break }
+            match commands.recv().await {
+                Some(command) => command,
+                None => break,
+            }
         };
         match command {
             Command::RefreshHealth => emit_health(&events, &mut backend).await,
@@ -395,14 +426,18 @@ pub async fn run_actor<B: GatewayBackend>(
                     let _ = events.send(Event::Notice(format!("stopped {name}")));
                     refresh_list(&events, &mut backend).await;
                 }
-                Err(message) => { let _ = events.send(Event::Error(message)); }
+                Err(message) => {
+                    let _ = events.send(Event::Error(message));
+                }
             },
             Command::StartSandbox(name) => match backend.start(name.clone()).await {
                 Ok(()) => {
                     let _ = events.send(Event::Notice(format!("started {name}")));
                     refresh_list(&events, &mut backend).await;
                 }
-                Err(message) => { let _ = events.send(Event::Error(message)); }
+                Err(message) => {
+                    let _ = events.send(Event::Error(message));
+                }
             },
             Command::DeleteSandbox(name) => match backend.delete(name.clone()).await {
                 Ok(()) => {
@@ -431,7 +466,15 @@ pub async fn run_actor<B: GatewayBackend>(
             }
             Command::SubmitTask(request) => {
                 last_used.insert(request.sandbox.clone(), std::time::Instant::now());
-                handle_task(&events, &mut backend, signer.as_ref(), ledger.as_mut(), &settings, request).await;
+                handle_task(
+                    &events,
+                    &mut backend,
+                    signer.as_ref(),
+                    ledger.as_mut(),
+                    &settings,
+                    request,
+                )
+                .await;
             }
             Command::Shutdown => break,
         }
@@ -553,10 +596,19 @@ async fn execute_envelope<B: GatewayBackend>(
         }));
         return;
     }
-    let session = settings.session.clone().unwrap_or_else(|| format!("sessions/{id}"));
+    let session = settings
+        .session
+        .clone()
+        .unwrap_or_else(|| format!("sessions/{id}"));
     let _ = events.send(Event::TaskStarted { id: id.clone() });
     let run = match backend
-        .run_task(sandbox, session, public_key_hex.to_owned(), line, request_id.clone())
+        .run_task(
+            sandbox,
+            session,
+            public_key_hex.to_owned(),
+            line,
+            request_id.clone(),
+        )
         .await
     {
         Ok(value) => value,
@@ -570,7 +622,10 @@ async fn execute_envelope<B: GatewayBackend>(
             return;
         }
     };
-    let parsed = run.terminal_line.as_deref().and_then(|line| TerminalRecord::parse(line).ok());
+    let parsed = run
+        .terminal_line
+        .as_deref()
+        .and_then(|line| TerminalRecord::parse(line).ok());
     let outcome = match parsed {
         None => TaskOutcome {
             id: id.clone(),
@@ -700,7 +755,12 @@ mod tests {
             Box::pin(async move {
                 let id = serde_json::from_str::<serde_json::Value>(&envelope_line)
                     .ok()
-                    .and_then(|value| value.get("id").and_then(|id| id.as_str()).map(str::to_owned))
+                    .and_then(|value| {
+                        value
+                            .get("id")
+                            .and_then(|id| id.as_str())
+                            .map(str::to_owned)
+                    })
                     .unwrap_or_default();
                 let record = serde_json::json!({
                     "v": 1, "kind": "result", "id": id,
@@ -722,16 +782,30 @@ mod tests {
         stops: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     }
     impl GatewayBackend for CountingBackend {
-        fn health(&mut self) -> BoxFuture<'_, Result<HealthSnapshot, String>> { self.inner.health() }
-        fn list(&mut self) -> BoxFuture<'_, Result<Vec<SandboxInfo>, String>> { self.inner.list() }
-        fn create(&mut self, r: CreateSandboxRequest) -> BoxFuture<'_, Result<(), String>> { self.inner.create(r) }
-        fn delete(&mut self, n: String) -> BoxFuture<'_, Result<(), String>> { self.inner.delete(n) }
+        fn health(&mut self) -> BoxFuture<'_, Result<HealthSnapshot, String>> {
+            self.inner.health()
+        }
+        fn list(&mut self) -> BoxFuture<'_, Result<Vec<SandboxInfo>, String>> {
+            self.inner.list()
+        }
+        fn create(&mut self, r: CreateSandboxRequest) -> BoxFuture<'_, Result<(), String>> {
+            self.inner.create(r)
+        }
+        fn delete(&mut self, n: String) -> BoxFuture<'_, Result<(), String>> {
+            self.inner.delete(n)
+        }
         fn stop(&mut self, n: String) -> BoxFuture<'_, Result<(), String>> {
             self.stops.lock().unwrap().push(n.clone());
             self.inner.stop(n)
         }
-        fn start(&mut self, n: String) -> BoxFuture<'_, Result<(), String>> { self.inner.start(n) }
-        fn watch_logs(&mut self, n: String, e: Sender<Event>) -> BoxFuture<'_, Result<LogTask, String>> {
+        fn start(&mut self, n: String) -> BoxFuture<'_, Result<(), String>> {
+            self.inner.start(n)
+        }
+        fn watch_logs(
+            &mut self,
+            n: String,
+            e: Sender<Event>,
+        ) -> BoxFuture<'_, Result<LogTask, String>> {
             self.inner.watch_logs(n, e)
         }
         fn run_task(
@@ -754,7 +828,10 @@ mod tests {
             if let Ok(event) = evt_rx.try_recv() {
                 return event;
             }
-            assert!(tokio::time::Instant::now() < deadline, "event within timeout");
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "event within timeout"
+            );
             tokio::task::yield_now().await;
         }
     }
@@ -806,7 +883,8 @@ mod tests {
         let (evt_tx, evt_rx) = mpsc::channel();
         let settings = TaskSettings {
             seed_hex: "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f".to_owned(),
-            ledger_dir: std::env::temp_dir().join(format!("fh-gw-task-test-{}", std::process::id())),
+            ledger_dir: std::env::temp_dir()
+                .join(format!("fh-gw-task-test-{}", std::process::id())),
             binary: "/sandbox/freehand-mbt.exe".to_owned(),
             session: None,
             idle_timeout_ms: 0,
@@ -816,10 +894,12 @@ mod tests {
 
         assert!(matches!(next(&evt_rx).await, Event::Health { .. }));
         assert!(matches!(next(&evt_rx).await, Event::Sandboxes(_)));
-        commands.send(Command::SubmitTask(TaskSubmit {
-            text: "do the thing".into(),
-            sandbox: "sb1".into(),
-        })).unwrap();
+        commands
+            .send(Command::SubmitTask(TaskSubmit {
+                text: "do the thing".into(),
+                sandbox: "sb1".into(),
+            }))
+            .unwrap();
         assert!(matches!(next(&evt_rx).await, Event::TaskStarted { .. }));
         let outcome = match next(&evt_rx).await {
             Event::TaskFinished(outcome) => outcome,
@@ -828,7 +908,10 @@ mod tests {
         assert_eq!(outcome.status, "done", "detail={}", outcome.detail);
 
         commands.send(Command::Shutdown).unwrap();
-        tokio::time::timeout(Duration::from_secs(3), task).await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     fn assert_uuid_v4(value: &str) {
@@ -838,11 +921,17 @@ mod tests {
             if matches!(i, 8 | 13 | 18 | 23) {
                 assert_eq!(*byte, b'-', "uuid hyphen at {i}: {value}");
             } else {
-                assert!((*byte as char).is_ascii_hexdigit(), "uuid hex at {i}: {value}");
+                assert!(
+                    (*byte as char).is_ascii_hexdigit(),
+                    "uuid hex at {i}: {value}"
+                );
             }
         }
         assert_eq!(bytes[14], b'4', "uuid version nibble: {value}");
-        assert!(matches!(bytes[19], b'8' | b'9' | b'a' | b'b'), "uuid variant: {value}");
+        assert!(
+            matches!(bytes[19], b'8' | b'9' | b'a' | b'b'),
+            "uuid variant: {value}"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -863,10 +952,12 @@ mod tests {
         assert!(matches!(next(&evt_rx).await, Event::Health { .. }));
         assert!(matches!(next(&evt_rx).await, Event::Sandboxes(_)));
         for text in ["first task", "second task"] {
-            commands.send(Command::SubmitTask(TaskSubmit {
-                text: text.into(),
-                sandbox: "sb1".into(),
-            })).unwrap();
+            commands
+                .send(Command::SubmitTask(TaskSubmit {
+                    text: text.into(),
+                    sandbox: "sb1".into(),
+                }))
+                .unwrap();
             assert!(matches!(next(&evt_rx).await, Event::TaskStarted { .. }));
             let outcome = match next(&evt_rx).await {
                 Event::TaskFinished(outcome) => outcome,
@@ -875,7 +966,10 @@ mod tests {
             assert_eq!(outcome.status, "done", "detail={}", outcome.detail);
         }
         commands.send(Command::Shutdown).unwrap();
-        tokio::time::timeout(Duration::from_secs(3), task).await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .unwrap()
+            .unwrap();
 
         let body = std::fs::read_to_string(dir.join("exec.jsonl")).expect("exec.jsonl exists");
         let rows: Vec<serde_json::Value> = body
@@ -889,7 +983,11 @@ mod tests {
         assert_uuid_v4(first);
         assert_uuid_v4(second);
         assert_ne!(first, second, "each attempt needs a fresh request_id");
-        assert_eq!(rows[0].as_object().unwrap().len(), 3, "audit only stores id fields");
+        assert_eq!(
+            rows[0].as_object().unwrap().len(),
+            3,
+            "audit only stores id fields"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -914,18 +1012,25 @@ mod tests {
         let (commands, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         let (evt_tx, _evt_rx) = mpsc::channel();
         let actor = tokio::spawn(run_actor(backend, settings, cmd_rx, evt_tx));
-        commands.send(Command::SubmitTask(TaskSubmit {
-            text: "hello".to_owned(),
-            sandbox: "sb1".to_owned(),
-        })).unwrap();
+        commands
+            .send(Command::SubmitTask(TaskSubmit {
+                text: "hello".to_owned(),
+                sandbox: "sb1".to_owned(),
+            }))
+            .unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
         while std::time::Instant::now() < deadline {
-            if !stops.lock().unwrap().is_empty() { break; }
+            if !stops.lock().unwrap().is_empty() {
+                break;
+            }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert_eq!(stops.lock().unwrap().as_slice(), &["sb1".to_owned()]);
         commands.send(Command::Shutdown).unwrap();
-        tokio::time::timeout(Duration::from_secs(3), actor).await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(3), actor)
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -962,8 +1067,15 @@ mod tests {
             let mut ledger = Ledger::open(dir.clone()).unwrap();
             let (evt_tx, evt_rx) = mpsc::channel();
             execute_envelope(
-                &evt_tx, &mut backend, &mut ledger, &key, &settings,
-                "sb1".to_owned(), id.clone(), nonce.clone(), line.clone(),
+                &evt_tx,
+                &mut backend,
+                &mut ledger,
+                &key,
+                &settings,
+                "sb1".to_owned(),
+                id.clone(),
+                nonce.clone(),
+                line.clone(),
             )
             .await;
             assert!(matches!(evt_rx.try_recv(), Ok(Event::TaskStarted { .. })));
@@ -972,15 +1084,26 @@ mod tests {
                 other => panic!("expected done, got {other:?}"),
             }
         }
-        assert_eq!(runs.load(Ordering::SeqCst), 1, "first run must execute once");
+        assert_eq!(
+            runs.load(Ordering::SeqCst),
+            1,
+            "first run must execute once"
+        );
 
         // Simulate a scheduler restart: a brand-new ledger over the same dir.
         {
             let mut restarted = Ledger::open(dir.clone()).unwrap();
             let (evt_tx, evt_rx) = mpsc::channel();
             execute_envelope(
-                &evt_tx, &mut backend, &mut restarted, &key, &settings,
-                "sb1".to_owned(), id.clone(), nonce.clone(), line.clone(),
+                &evt_tx,
+                &mut backend,
+                &mut restarted,
+                &key,
+                &settings,
+                "sb1".to_owned(),
+                id.clone(),
+                nonce.clone(),
+                line.clone(),
             )
             .await;
             match evt_rx.try_recv() {
@@ -990,9 +1113,16 @@ mod tests {
                 }
                 other => panic!("expected replay rejection, got {other:?}"),
             }
-            assert!(evt_rx.try_recv().is_err(), "rejection must not start a task");
+            assert!(
+                evt_rx.try_recv().is_err(),
+                "rejection must not start a task"
+            );
         }
-        assert_eq!(runs.load(Ordering::SeqCst), 1, "workload must not re-execute");
+        assert_eq!(
+            runs.load(Ordering::SeqCst),
+            1,
+            "workload must not re-execute"
+        );
     }
 
     /// Real FHSP loop: sign a task, exec it in a live sandbox, cross-check.
@@ -1023,7 +1153,8 @@ mod tests {
         let run = backend
             .run_task(
                 std::env::var("FH_E2E_SANDBOX").unwrap_or_else(|_| "e2e2".to_owned()),
-                std::env::var("FH_E2E_SESSION").unwrap_or_else(|_| "/sandbox/sessions/e2erun".to_owned()),
+                std::env::var("FH_E2E_SESSION")
+                    .unwrap_or_else(|_| "/sandbox/sessions/e2erun".to_owned()),
                 signer.public_key_hex(),
                 line,
                 fresh_request_id(),
@@ -1083,7 +1214,10 @@ mod tests {
         assert!(found, "created sandbox must appear in list");
         deleted.expect("delete sandbox");
         let after = backend.list().await.expect("list after delete");
-        assert!(!after.iter().any(|item| item.name == name), "sandbox must be gone");
+        assert!(
+            !after.iter().any(|item| item.name == name),
+            "sandbox must be gone"
+        );
         println!("live CRUD ok: {name} created, listed, deleted");
     }
 
