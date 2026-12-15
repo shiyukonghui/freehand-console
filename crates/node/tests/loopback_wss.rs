@@ -424,6 +424,27 @@ fn seed_runtime(
     assert!(effective.get("params").is_none());
 }
 
+fn seed_connection_only(
+    paths: &RuntimePaths,
+    scheduler_url: &str,
+    scheduler_pub: &str,
+    task_pub: &str,
+) {
+    let now = now_ms();
+    save_connection(paths, scheduler_url, CONN_API_KEY, now).unwrap();
+    let connection = load_connection(paths).unwrap().unwrap();
+    let ack = HelloAck {
+        session_id: "seed".into(),
+        conn_id: CONN_ID.into(),
+        scheduler_pub: scheduler_pub.into(),
+        task_pub: task_pub.into(),
+        model: Value::Null,
+        backend_policy: Value::Null,
+        server_ts: now,
+    };
+    save_trusted_keys(paths, &connection, &ack, now).unwrap();
+}
+
 struct UploadCapture {
     path: String,
     authorization: Option<String>,
@@ -823,6 +844,126 @@ async fn loopback_wss_handshake_task_upload_and_reconnect_with_real_rungvx() {
     assert_eq!(snapshot.connection.state, "connected");
     assert_eq!(snapshot.active.as_ref().unwrap().revision, 1);
     assert_eq!(snapshot.pending_outbox, 0);
+
+    node.abort();
+    let _ = node.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn loopback_wss_reconnect_isolates_reused_inbound_mid_by_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = RuntimePaths::new(dir.path());
+    paths.ensure_layout().unwrap();
+    let tls = test_tls();
+    let mut scheduler =
+        start_scheduler(tls.acceptor.clone(), "Bearer loopback-connection-key").await;
+    let scheduler_seed = hex::encode([21u8; 32]);
+    let task_seed = hex::encode([22u8; 32]);
+    let scheduler_pub = signing_public_key_hex(&scheduler_seed).unwrap();
+    let task_pub = signing_public_key_hex(&task_seed).unwrap();
+    seed_connection_only(&paths, &scheduler.url, &scheduler_pub, &task_pub);
+    let node = tokio::spawn(run_node_with_options(
+        paths.clone(),
+        NodeOptions {
+            extra_root_der: Some(tls.root_der.clone()),
+            executor: None,
+        },
+    ));
+
+    let lease_mid = "m_n_reconnect_1";
+    let offer_mid = "m_n_reconnect_2";
+    let now = now_ms();
+    let mut ws = accept_client(&mut scheduler, &scheduler_pub, &task_pub, "session-1").await;
+    let first_lease = Frame::new(
+        FrameKind::LeaseRenew,
+        lease_mid.into(),
+        now,
+        None,
+        json!({"expires_at": now + 60_000}),
+    );
+    send_frame(&mut ws, first_lease.clone()).await;
+    let lease_ack = recv_kind(&mut ws, FrameKind::LeaseRenewAck).await;
+    assert_eq!(lease_ack.body["expires_at"], now + 60_000);
+    send_frame(
+        &mut ws,
+        Frame::new(
+            FrameKind::BackendOffer,
+            offer_mid.into(),
+            now,
+            None,
+            json!({
+                "manifest": {"backend_id": "gvx-live-0001", "revision": 1},
+                "inline": null
+            }),
+        ),
+    )
+    .await;
+    let rejected = recv_kind(&mut ws, FrameKind::BackendReject).await;
+    assert_eq!(rejected.body["backend_id"], "gvx-live-0001");
+
+    // Same session: an exact retransmission replays the cached response.
+    send_frame(&mut ws, first_lease).await;
+    let replay = recv_kind(&mut ws, FrameKind::LeaseRenewAck).await;
+    assert_eq!(replay.resent, Some(true));
+    assert_eq!(replay.body["expires_at"], now + 60_000);
+
+    // Reconnect the same runtime directory in a new scheduler session.
+    ws.close(None).await.unwrap();
+    drop(ws);
+    let mut ws = accept_client(&mut scheduler, &scheduler_pub, &task_pub, "session-2").await;
+    let later = now_ms();
+    send_frame(
+        &mut ws,
+        Frame::new(
+            FrameKind::LeaseRenew,
+            lease_mid.into(),
+            later,
+            None,
+            json!({"expires_at": later + 120_000}),
+        ),
+    )
+    .await;
+    let lease_ack = recv_kind(&mut ws, FrameKind::LeaseRenewAck).await;
+    assert_eq!(lease_ack.body["expires_at"], later + 120_000);
+    send_frame(
+        &mut ws,
+        Frame::new(
+            FrameKind::BackendOffer,
+            offer_mid.into(),
+            later,
+            None,
+            json!({
+                "manifest": {"backend_id": "gvx-live-0002", "revision": 2},
+                "inline": null
+            }),
+        ),
+    )
+    .await;
+    let rejected = recv_kind(&mut ws, FrameKind::BackendReject).await;
+    assert_eq!(rejected.body["backend_id"], "gvx-live-0002");
+
+    let capacity = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let frame = recv_frame(&mut ws).await;
+            if frame.frame_kind() == Some(FrameKind::CapacityUpdate) {
+                return frame;
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for capacity update after reconnect");
+    assert!(
+        capacity.body["node_id"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("n_"))
+    );
+    assert!(
+        !node.is_finished(),
+        "node exited after reconnect: {:?}",
+        node.await
+    );
+    let snapshot = read_snapshot(&paths).unwrap().unwrap();
+    assert_eq!(snapshot.connection.state, "connected");
 
     node.abort();
     let _ = node.await;

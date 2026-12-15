@@ -161,45 +161,70 @@ struct ProcessedEntry {
 struct ProcessedFile {
     schema: u32,
     #[serde(default)]
-    entries: BTreeMap<String, ProcessedEntry>,
+    sessions: BTreeMap<String, BTreeMap<String, ProcessedEntry>>,
 }
 
-/// Durable deduplication memory for inbound state-changing messages. Only
-/// result bodies suitable for resending are stored; no secrets are accepted
-/// for frames of this class.
+/// Durable deduplication memory for inbound state-changing messages. Entries
+/// are scoped to the scheduler WebSocket session from hello_ack so a reconnect
+/// can reuse mids from a fresh sequence without colliding with old history.
+/// Only result bodies suitable for resending are stored; no secrets are
+/// accepted for frames of this class.
 #[derive(Debug)]
 pub struct ProcessedInbound {
     paths: RuntimePaths,
-    entries: BTreeMap<String, ProcessedEntry>,
+    session_id: String,
+    sessions: BTreeMap<String, BTreeMap<String, ProcessedEntry>>,
 }
 
 impl ProcessedInbound {
     pub fn open(paths: &RuntimePaths) -> Result<Self, String> {
         let file = paths.ledger_dir().join("processed-inbound.json");
-        let entries = read_json::<ProcessedFile>(&file)?
-            .filter(|value| value.schema == 1)
-            .map(|value| value.entries)
+        let sessions = read_json::<ProcessedFile>(&file)?
+            .filter(|value| value.schema == 2)
+            .map(|value| value.sessions)
             .unwrap_or_default();
         Ok(Self {
             paths: paths.clone(),
-            entries,
+            session_id: String::new(),
+            sessions,
         })
     }
 
+    /// Scope deduplication to a scheduler WebSocket session. Records from
+    /// previous sessions are dropped because their mids no longer identify the
+    /// same frames once the scheduler restarts its sequence.
+    pub fn set_session(&mut self, session_id: &str) -> Result<(), String> {
+        if self.session_id == session_id {
+            return Ok(());
+        }
+        self.session_id = session_id.to_owned();
+        let had_other_sessions = self.sessions.keys().any(|id| id != &self.session_id);
+        self.sessions.retain(|id, _| id == &self.session_id);
+        if had_other_sessions {
+            self.save()?;
+        }
+        Ok(())
+    }
+
+    fn current(&self) -> Option<&BTreeMap<String, ProcessedEntry>> {
+        self.sessions.get(&self.session_id)
+    }
+
     pub fn response(&self, mid: &str) -> Option<Frame> {
-        self.entries
-            .get(mid)
+        self.current()
+            .and_then(|entries| entries.get(mid))
             .and_then(|entry| entry.response.clone())
     }
 
     pub fn seen(&self, mid: &str, body_hash: &str) -> bool {
-        self.entries
-            .get(mid)
+        self.current()
+            .and_then(|entries| entries.get(mid))
             .is_some_and(|entry| entry.body_hash == body_hash)
     }
 
     pub fn has_mid(&self, mid: &str) -> bool {
-        self.entries.contains_key(mid)
+        self.current()
+            .is_some_and(|entries| entries.contains_key(mid))
     }
 
     pub fn remember(
@@ -209,14 +234,17 @@ impl ProcessedInbound {
         response: Option<Frame>,
         now_ms: i64,
     ) -> Result<(), String> {
-        self.entries.insert(
-            mid.to_owned(),
-            ProcessedEntry {
-                body_hash: body_hash.to_owned(),
-                response,
-                processed_at_ms: now_ms,
-            },
-        );
+        self.sessions
+            .entry(self.session_id.clone())
+            .or_default()
+            .insert(
+                mid.to_owned(),
+                ProcessedEntry {
+                    body_hash: body_hash.to_owned(),
+                    response,
+                    processed_at_ms: now_ms,
+                },
+            );
         self.save()
     }
 
@@ -225,8 +253,8 @@ impl ProcessedInbound {
         atomic_write_json(
             &file,
             &ProcessedFile {
-                schema: 1,
-                entries: self.entries.clone(),
+                schema: 2,
+                sessions: self.sessions.clone(),
             },
         )
     }
@@ -304,5 +332,48 @@ mod tests {
         assert!(reopened.seen("m_1", "hash-a"));
         assert!(!reopened.seen("m_1", "hash-b"));
         assert_eq!(reopened.response("m_1").unwrap().body["state"], "scheduled");
+    }
+
+    #[test]
+    fn processed_inbound_isolates_mid_dedup_by_websocket_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::new(dir.path());
+        paths.ensure_layout().unwrap();
+        let mut processed = ProcessedInbound::open(&paths).unwrap();
+        processed.set_session("session-1").unwrap();
+        let reply = Frame::new(
+            FrameKind::LeaseRenewAck,
+            "m_reply_1".into(),
+            10,
+            None,
+            json!({"expires_at": 100}),
+        );
+        processed
+            .remember("m_n_1", "hash-a", Some(reply), 10)
+            .unwrap();
+        assert!(processed.seen("m_n_1", "hash-a"));
+        assert!(!processed.seen("m_n_1", "hash-b"));
+        assert!(processed.has_mid("m_n_1"));
+        assert_eq!(processed.response("m_n_1").unwrap().body["expires_at"], 100);
+
+        // Reopening within the same session keeps durable deduplication.
+        let mut reopened = ProcessedInbound::open(&paths).unwrap();
+        reopened.set_session("session-1").unwrap();
+        assert!(reopened.seen("m_n_1", "hash-a"));
+        assert!(!reopened.seen("m_n_1", "hash-b"));
+
+        // A new scheduler session may reuse the mid with a different body.
+        reopened.set_session("session-2").unwrap();
+        assert!(!reopened.has_mid("m_n_1"));
+        assert!(reopened.response("m_n_1").is_none());
+        reopened.remember("m_n_1", "hash-b", None, 20).unwrap();
+        assert!(reopened.seen("m_n_1", "hash-b"));
+        assert!(!reopened.seen("m_n_1", "hash-a"));
+
+        let file = paths.ledger_dir().join("processed-inbound.json");
+        let raw: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        assert_eq!(raw["schema"], 2);
+        assert!(raw["sessions"].get("session-1").is_none());
+        assert_eq!(raw["sessions"]["session-2"]["m_n_1"]["body_hash"], "hash-b");
     }
 }

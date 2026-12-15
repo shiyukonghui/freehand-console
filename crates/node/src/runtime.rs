@@ -343,6 +343,7 @@ impl Supervisor {
                 }
             };
             attempt = 0;
+            self.processed.set_session(&ack.session_id)?;
             self.conn_id = ack.conn_id.clone();
             self.scheduler_pub = trusted.scheduler_pub.clone();
             self.task_pub = trusted.task_pub.clone();
@@ -1958,5 +1959,48 @@ mod tests {
         assert_eq!(out[0].body["state"], "cancelled");
         assert!(sup.due_remove_frames(execute_at + 1).is_empty());
         assert_eq!(sup.backend.active().unwrap().revision, 1);
+    }
+
+    #[tokio::test]
+    async fn inbound_mid_dedup_is_scoped_to_websocket_session() {
+        let (_dir, mut sup, _sched, _task_seed) = fixture().await;
+        sup.processed.set_session("session-1").unwrap();
+        let now = now_ms();
+        let first = Frame::new(
+            FrameKind::LeaseRenew,
+            "m_n_1".into(),
+            now,
+            None,
+            json!({"expires_at": now + 60_000}),
+        );
+        let out = sup.handle_frame(first.clone(), now).await.unwrap();
+        assert_eq!(out[0].frame_kind(), Some(FrameKind::LeaseRenewAck));
+        assert_eq!(out[0].body["expires_at"], now + 60_000);
+
+        let replay = sup.handle_frame(first, now).await.unwrap();
+        assert_eq!(replay[0].resent, Some(true));
+        assert_eq!(replay[0].body, out[0].body);
+
+        let conflict = Frame::new(
+            FrameKind::LeaseRenew,
+            "m_n_1".into(),
+            now,
+            None,
+            json!({"expires_at": now + 90_000}),
+        );
+        let error = sup.handle_frame(conflict, now).await.unwrap_err();
+        assert_eq!(error, "mid reused with a different body");
+
+        sup.processed.set_session("session-2").unwrap();
+        let reused = Frame::new(
+            FrameKind::LeaseRenew,
+            "m_n_1".into(),
+            now,
+            None,
+            json!({"expires_at": now + 90_000}),
+        );
+        let out = sup.handle_frame(reused, now).await.unwrap();
+        assert_eq!(out[0].frame_kind(), Some(FrameKind::LeaseRenewAck));
+        assert_eq!(out[0].body["expires_at"], now + 90_000);
     }
 }
