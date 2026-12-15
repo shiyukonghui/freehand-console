@@ -318,6 +318,19 @@ pub struct CapacityUpdate {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
+pub struct TaskModelCandidate {
+    #[serde(default)]
+    pub model_id: i64,
+    #[serde(default)]
+    pub provider_id: i64,
+    pub api_base: String,
+    pub model: String,
+    pub provider: String,
+    pub api_key_env: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct TaskAssign {
     pub task_id: String,
     pub request_id: String,
@@ -329,6 +342,8 @@ pub struct TaskAssign {
     pub deadline_ms: i64,
     pub sig: String,
     pub ts: i64,
+    #[serde(default)]
+    pub models: Vec<TaskModelCandidate>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -487,5 +502,29 @@ mod tests {
         };
         let value = serde_json::to_value(&ack).unwrap();
         assert_eq!(serde_json::from_value::<HelloAck>(value).unwrap(), ack);
+    }
+
+    #[test]
+    fn task_assign_models_default_missing_and_round_trip() {
+        let legacy = serde_json::json!({
+            "task_id": "t", "request_id": "r", "backend_id": "b", "revision": 1,
+            "conn_id": "c", "envelope": "e", "gateway_key": "g",
+            "deadline_ms": 10, "sig": "s", "ts": 1
+        });
+        let parsed: TaskAssign = serde_json::from_value(legacy.clone()).unwrap();
+        assert!(parsed.models.is_empty());
+
+        let mut with_models = legacy;
+        with_models["models"] = serde_json::json!([
+            {"model_id": 13, "provider_id": 2, "api_base": "https://a/v1", "model": "m1", "provider": "openai-responses", "api_key_env": "K1"},
+            {"model_id": 12, "provider_id": 3, "api_base": "https://b/v1", "model": "m2", "provider": "anthropic", "api_key_env": "K2"}
+        ]);
+        let parsed: TaskAssign = serde_json::from_value(with_models).unwrap();
+        assert_eq!(parsed.models.len(), 2);
+        assert_eq!(parsed.models[0].api_base, "https://a/v1");
+        assert_eq!(parsed.models[1].model_id, 12);
+        let encoded = serde_json::to_value(&parsed).unwrap();
+        let again: TaskAssign = serde_json::from_value(encoded).unwrap();
+        assert_eq!(again, parsed);
     }
 }

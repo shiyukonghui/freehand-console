@@ -36,7 +36,7 @@ pub struct ScalePolicy {
 impl Default for ScalePolicy {
     fn default() -> Self {
         Self {
-            max_slots: 4,
+            max_slots: 6,
             high_water_percent: 70,
             sustain_ms: 5_000,
             idle_timeout_ms: 60_000,
@@ -201,6 +201,34 @@ impl ExecutorPool {
             .any(|slot| slot.task_id.as_deref() == Some(task_id) && slot.state == "busy")
     }
 
+    /// True when this backend/revision pool should be considered under
+    /// pressure: busy ratio at/above high water, or no free slot at all.
+    pub fn high_water_reached(
+        &self,
+        backend_id: &str,
+        revision: u64,
+        policy: &ScalePolicy,
+    ) -> bool {
+        let live = self
+            .slots
+            .iter()
+            .filter(|slot| slot.backend_id == backend_id && slot.revision == revision)
+            .count();
+        if live == 0 {
+            return false;
+        }
+        let busy = self
+            .slots
+            .iter()
+            .filter(|slot| {
+                slot.backend_id == backend_id && slot.revision == revision && slot.state == "busy"
+            })
+            .count();
+        let ratio = busy * 100 / live;
+        let no_free = busy == live;
+        ratio >= policy.high_water_percent as usize || no_free
+    }
+
     /// Expand when all slots are busy for the sustained threshold and the hard
     /// local cap is not reached.
     pub fn maybe_scale_up(
@@ -211,21 +239,17 @@ impl ExecutorPool {
         high_since_ms: Option<i64>,
         now_ms: i64,
     ) -> Result<Option<String>, String> {
-        let live: Vec<&SlotRecord> = self
+        let live = self
             .slots
             .iter()
             .filter(|slot| slot.backend_id == backend_id && slot.revision == revision)
-            .collect();
-        if live.len() >= policy.max_slots || live.is_empty() {
+            .count();
+        if live >= policy.max_slots || live == 0 {
             return Ok(None);
         }
-        let busy = live.iter().filter(|slot| slot.state == "busy").count();
-        let ratio = busy * 100 / live.len();
-        let high_water_percent = policy.high_water_percent as usize;
         let sustained =
             high_since_ms.is_some_and(|since| now_ms.saturating_sub(since) >= policy.sustain_ms);
-        let no_free = busy == live.len();
-        if !sustained || (ratio < high_water_percent && !no_free) {
+        if !sustained || !self.high_water_reached(backend_id, revision, policy) {
             return Ok(None);
         }
         let slot_id = format!("slot-{}", self.next_id);
@@ -419,5 +443,24 @@ mod tests {
         let removed = pool.shrink_idle("gvx", 1, 100, 5).unwrap();
         assert_eq!(removed.len(), 1);
         assert_eq!(pool.capacity("gvx", 1).unwrap().total, 1);
+    }
+
+    #[test]
+    fn default_policy_allows_six_slots_and_high_water_predicate_matches_ratio() {
+        assert_eq!(ScalePolicy::default().max_slots, 6);
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::new(dir.path());
+        paths.ensure_layout().unwrap();
+        let mut pool = ExecutorPool::open(&paths).unwrap();
+        pool.ensure_baseline("gvx", 1, 0).unwrap();
+        let policy = ScalePolicy::default();
+        assert!(!pool.high_water_reached("gvx", 1, &policy));
+        pool.reserve("gvx", 1, "t", 1).unwrap();
+        assert!(pool.high_water_reached("gvx", 1, &policy));
+        pool.ensure_baseline("gvx", 2, 2).unwrap();
+        pool.reserve("gvx", 2, "t2", 3).unwrap();
+        let mut pool2 = ExecutorPool::open(&paths).unwrap();
+        pool2.ensure_baseline("gvx", 3, 4).unwrap();
+        assert!(!pool2.high_water_reached("gvx", 3, &policy));
     }
 }

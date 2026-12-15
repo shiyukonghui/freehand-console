@@ -133,6 +133,53 @@ pub fn task_assign_domain(
     )
 }
 
+/// Domain suffix for optional task-level model candidates. Missing, null or an
+/// empty array keeps the legacy v1 domain byte-for-byte unchanged.
+pub fn task_assign_models_suffix(models: Option<&Value>) -> Result<String, ProtocolError> {
+    let bad = || {
+        ProtocolError::new(
+            RejectCode::BadAssignSignature,
+            "task.assign models are invalid",
+        )
+    };
+    match models {
+        None | Some(Value::Null) => Ok(String::new()),
+        Some(Value::Array(items)) if items.is_empty() => Ok(String::new()),
+        Some(value @ Value::Array(_)) => {
+            let canonical = canonical_json(value).map_err(|_| bad())?;
+            Ok(format!("|{}", sha256_hex(canonical.as_bytes())))
+        }
+        Some(_) => Err(bad()),
+    }
+}
+
+/// Full task.assign outer signing domain with optional task-level model candidates.
+pub fn task_assign_domain_with_models(
+    task_id: &str,
+    backend_id: &str,
+    revision: u64,
+    conn_id: &str,
+    envelope_line: &str,
+    gateway_key: &str,
+    ts: i64,
+    deadline_ms: i64,
+    request_id: &str,
+    models: Option<&Value>,
+) -> Result<String, ProtocolError> {
+    let base = task_assign_domain(
+        task_id,
+        backend_id,
+        revision,
+        conn_id,
+        envelope_line,
+        gateway_key,
+        ts,
+        deadline_ms,
+        request_id,
+    );
+    Ok(format!("{}{}", base, task_assign_models_suffix(models)?))
+}
+
 pub fn verify_task_assign_signature(body: &Value, task_pub_hex: &str) -> Result<(), ProtocolError> {
     let fail = || {
         ProtocolError::new(
@@ -158,7 +205,7 @@ pub fn verify_task_assign_signature(body: &Value, task_pub_hex: &str) -> Result<
         .ok_or_else(fail)?;
     let request_id = text("request_id")?;
     let sig = text("sig")?;
-    let domain = task_assign_domain(
+    let domain = task_assign_domain_with_models(
         task_id,
         backend_id,
         revision,
@@ -168,7 +215,9 @@ pub fn verify_task_assign_signature(body: &Value, task_pub_hex: &str) -> Result<
         ts,
         deadline_ms,
         request_id,
-    );
+        object.get("models"),
+    )
+    .map_err(|_| fail())?;
     verify_bytes(task_pub_hex, domain.as_bytes(), sig).map_err(|_| fail())
 }
 
@@ -253,6 +302,120 @@ mod tests {
         body["deadline_ms"] = json!(5000);
         body["envelope"] = json!(format!("{envelope}\n"));
         assert!(verify_task_assign_signature(&body, &key).is_err());
+    }
+
+    #[test]
+    fn task_domain_with_models_binds_candidate_order_and_api_base() {
+        let key = signing_public_key_hex(&seed()).unwrap();
+        let envelope =
+            r#"{"v":1,"kind":"task","id":"t_1","ts":10,"nonce":"n","text":"x","sig":"s"}"#;
+        let models = json!([
+            {"model_id": 13, "provider_id": 2, "api_base": "https://a.example/v1", "model": "m1", "provider": "openai-responses", "api_key_env": "K1"},
+            {"model_id": 12, "provider_id": 3, "api_base": "https://b.example/v1", "model": "m2", "provider": "anthropic", "api_key_env": "K2"}
+        ]);
+        let legacy = task_assign_domain("t_1", "gvx", 3, "conn", envelope, "gw", 42, 5000, "req");
+        assert_eq!(
+            task_assign_domain_with_models(
+                "t_1", "gvx", 3, "conn", envelope, "gw", 42, 5000, "req", None
+            )
+            .unwrap(),
+            legacy
+        );
+        assert_eq!(
+            task_assign_domain_with_models(
+                "t_1",
+                "gvx",
+                3,
+                "conn",
+                envelope,
+                "gw",
+                42,
+                5000,
+                "req",
+                Some(&json!([]))
+            )
+            .unwrap(),
+            legacy
+        );
+        let domain = task_assign_domain_with_models(
+            "t_1",
+            "gvx",
+            3,
+            "conn",
+            envelope,
+            "gw",
+            42,
+            5000,
+            "req",
+            Some(&models),
+        )
+        .unwrap();
+        let canonical = canonical_json(&models).unwrap();
+        assert_eq!(
+            domain,
+            format!("{}|{}", legacy, sha256_hex(canonical.as_bytes()))
+        );
+        let sig = sign_bytes(&seed(), domain.as_bytes()).unwrap();
+        let body = json!({
+            "task_id": "t_1", "request_id": "req", "backend_id": "gvx", "revision": 3,
+            "conn_id": "conn", "envelope": envelope, "gateway_key": "gw",
+            "deadline_ms": 5000, "sig": sig, "ts": 42, "models": models
+        });
+        verify_task_assign_signature(&body, &key).unwrap();
+
+        let mut tampered = body.clone();
+        tampered["models"][0]["api_base"] = json!("https://evil.example/v1");
+        assert_eq!(
+            verify_task_assign_signature(&tampered, &key)
+                .unwrap_err()
+                .code,
+            RejectCode::BadAssignSignature
+        );
+        let mut swapped = body.clone();
+        swapped["models"].as_array_mut().unwrap().reverse();
+        assert!(verify_task_assign_signature(&swapped, &key).is_err());
+        let mut dropped = body.clone();
+        dropped.as_object_mut().unwrap().remove("models");
+        assert!(verify_task_assign_signature(&dropped, &key).is_err());
+    }
+
+    #[test]
+    fn task_models_domain_matches_shared_cross_language_vector() {
+        let seed = hex::encode([0x11u8; 32]);
+        let key = signing_public_key_hex(&seed).unwrap();
+        let envelope =
+            r#"{"v":1,"kind":"task","id":"t_1","ts":10,"nonce":"n","text":"x","sig":"s"}"#;
+        let models = json!([{
+            "model_id": 13, "provider_id": 2, "api_base": "https://a.example/v1",
+            "model": "m1", "provider": "openai-responses",
+            "api_key_env": "WORLDTODO_PROVIDER_2_API_KEY"
+        }]);
+        let domain = task_assign_domain_with_models(
+            "t_1",
+            "gvx",
+            3,
+            "conn",
+            envelope,
+            "gw",
+            42,
+            5000,
+            "req",
+            Some(&models),
+        )
+        .unwrap();
+        let expected_domain = "t_1|gvx|3|conn|a5041db7cf5778bf68ab9b7478ced64c07a6cf851d9861c10dd4b04582604fa0|gw|42|5000|req|a05842c73654f58e52ac4bc346f3b7f38bde7a8da7dfac0583dad55d96ff2d48";
+        assert_eq!(domain, expected_domain);
+        let sig = sign_bytes(&seed, domain.as_bytes()).unwrap();
+        assert_eq!(
+            sig,
+            "886e6f940fed2dbc84c3cb1b559f2a7ff227ed725e9f2b709418c3cc76ca3ccf34205b6f2992fd11dc4e3eb63378fdb0a845e6d4b18e5d19bbe1223b39797a02"
+        );
+        let body = json!({
+            "task_id": "t_1", "request_id": "req", "backend_id": "gvx", "revision": 3,
+            "conn_id": "conn", "envelope": envelope, "gateway_key": "gw",
+            "deadline_ms": 5000, "sig": sig, "ts": 42, "models": models
+        });
+        verify_task_assign_signature(&body, &key).unwrap();
     }
 
     #[test]

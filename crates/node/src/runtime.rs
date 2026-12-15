@@ -1,6 +1,6 @@
 use crate::backend::{BackendStore, artifact_paths};
 use crate::credentials::CredentialStore;
-use crate::driver::{RunCapture, TaskDriverConfig, TaskSpec};
+use crate::driver::{RunCapture, TaskDriverConfig, TaskModelOverride, TaskSpec};
 use crate::outbox::{Outbox, ProcessedInbound, RequestFence, body_hash, resent};
 use crate::pool::{ExecutorPool, ScalePolicy};
 use crate::remove::{PLAN_TTL_MS, REMOVE_GRACE_MS, RemovePlan, RemoveStore};
@@ -38,6 +38,27 @@ fn safe_component(value: &str) -> String {
     hex::encode(&fh_protocol::sign::sha256_hex(value.as_bytes()).as_bytes()[..16])
 }
 
+#[derive(Clone, Debug, serde::Serialize)]
+struct ModelAttemptSummary {
+    model_id: i64,
+    model: String,
+    provider: String,
+    exit_code: i32,
+    elapsed_ms: u64,
+    timed_out: bool,
+    cancelled: bool,
+    status: String,
+}
+
+enum PreparedAttempt {
+    Skipped(TaskModelCandidate),
+    Run {
+        candidate: TaskModelCandidate,
+        credential: SecretString,
+        model_override: Option<TaskModelOverride>,
+    },
+}
+
 #[derive(Debug)]
 enum WorkerEvent {
     Download {
@@ -57,6 +78,7 @@ enum WorkerEvent {
         slot_id: String,
         session_dir: String,
         result: Result<RunCapture, String>,
+        attempts: Vec<ModelAttemptSummary>,
     },
     Upload {
         task_id: String,
@@ -134,6 +156,8 @@ struct Supervisor {
     cancels: HashMap<String, oneshot::Sender<()>>,
     cancel_requested: HashSet<String>,
     policy: ScalePolicy,
+    scale_high_key: Option<(String, u64)>,
+    scale_high_since_ms: Option<i64>,
     http: reqwest::Client,
     last_lease_request_ms: i64,
     tls_root: Option<Vec<u8>>,
@@ -242,6 +266,8 @@ impl Supervisor {
             cancels: HashMap::new(),
             cancel_requested: HashSet::new(),
             policy: ScalePolicy::default(),
+            scale_high_key: None,
+            scale_high_since_ms: None,
             http,
             last_lease_request_ms: 0,
             tls_root,
@@ -501,10 +527,69 @@ impl Supervisor {
         }
     }
 
+    /// One local scale-up decision per tick. Keeps the high-water start time
+    /// only for the current active backend/revision; the pool itself remains
+    /// the source of truth for slot state and persistence.
+    fn maybe_scale_active(&mut self, now: i64) -> Option<String> {
+        let active = match self.backend.active().cloned() {
+            Some(active) => active,
+            None => {
+                self.scale_high_key = None;
+                self.scale_high_since_ms = None;
+                return None;
+            }
+        };
+        if !self
+            .pool
+            .high_water_reached(&active.backend_id, active.revision, &self.policy)
+        {
+            self.scale_high_key = None;
+            self.scale_high_since_ms = None;
+            return None;
+        }
+        let key = (active.backend_id.clone(), active.revision);
+        if self.scale_high_key.as_ref() != Some(&key) {
+            self.scale_high_key = Some(key);
+            self.scale_high_since_ms = Some(now);
+            return None;
+        }
+        let since = match self.scale_high_since_ms {
+            Some(since) => since,
+            None => {
+                self.scale_high_since_ms = Some(now);
+                return None;
+            }
+        };
+        match self.pool.maybe_scale_up(
+            &active.backend_id,
+            active.revision,
+            &self.policy,
+            Some(since),
+            now,
+        ) {
+            Ok(Some(slot_id)) => {
+                eprintln!(
+                    "executor scale up: {} ({}:{})",
+                    slot_id, active.backend_id, active.revision
+                );
+                self.scale_high_since_ms = Some(now);
+                Some(slot_id)
+            }
+            Ok(None) => None,
+            Err(error) => {
+                eprintln!("executor scale up failed: {error}");
+                self.scale_high_key = None;
+                self.scale_high_since_ms = None;
+                None
+            }
+        }
+    }
+
     async fn tick(&mut self, now: i64, sender: &mut WsSender) {
         self.creds.remove_expired(now);
         let mut frames = self.due_remove_frames(now);
         if let Some(active) = self.backend.active().cloned() {
+            let _ = self.maybe_scale_active(now);
             let _ = self.pool.shrink_idle(
                 &active.backend_id,
                 active.revision,
@@ -1293,6 +1378,14 @@ impl Supervisor {
                 )]);
             }
         };
+        if !assign.models.is_empty() && !valid_task_candidates(&assign.models) {
+            return Ok(vec![self.reject_task(
+                now,
+                &task_id,
+                &request_id,
+                "invalid_task_models",
+            )]);
+        }
         let artifact_root = self.backend.revision_dir(assign.revision).join("artifacts");
         let paths = match artifact_paths(&manifest, &artifact_root) {
             Ok(p) => p,
@@ -1333,7 +1426,7 @@ impl Supervisor {
                 "no_capacity",
             )]);
         };
-        let session_dir = self
+        let base_session_dir = self
             .paths
             .sessions_dir()
             .join(safe_component(&task_id))
@@ -1348,7 +1441,7 @@ impl Supervisor {
             accepted_at_ms: now,
             started_at_ms: None,
             finished_at_ms: None,
-            session_dir: Some(session_dir.display().to_string()),
+            session_dir: Some(base_session_dir.display().to_string()),
             detail: None,
         })?;
         let accepted = response(
@@ -1356,19 +1449,69 @@ impl Supervisor {
             now,
             &json!({"task_id": task_id, "request_id": request_id, "sandbox": slot_id}),
         );
-        let Some(credential) = self.creds.valid(&manifest.model.api_key_env, now) else {
-            let mut frames = vec![accepted];
-            frames.push(self.finish_local_failure(
-                &task_id,
-                &request_id,
-                &slot_id,
-                &session_dir,
-                "credential unavailable or expired",
-                now,
-            )?);
-            frames.push(self.capacity_frame(now));
-            return Ok(frames);
-        };
+        let task_level_models = !assign.models.is_empty();
+        let mut attempts_plan: Vec<PreparedAttempt> = Vec::new();
+        let mut runnable = 0usize;
+        if !task_level_models {
+            let env = manifest.model.api_key_env.clone();
+            let Some(credential) = self.creds.valid(&env, now) else {
+                let mut frames = vec![accepted];
+                frames.push(self.finish_local_failure(
+                    &task_id,
+                    &request_id,
+                    &slot_id,
+                    &base_session_dir,
+                    "credential unavailable or expired",
+                    now,
+                )?);
+                frames.push(self.capacity_frame(now));
+                return Ok(frames);
+            };
+            attempts_plan.push(PreparedAttempt::Run {
+                candidate: TaskModelCandidate {
+                    model_id: 0,
+                    provider_id: 0,
+                    api_base: manifest.model.api_base.clone(),
+                    model: manifest.model.model.clone(),
+                    provider: manifest.model.provider.clone(),
+                    api_key_env: env,
+                },
+                credential,
+                model_override: None,
+            });
+        } else {
+            for candidate in &assign.models {
+                match self.creds.valid(&candidate.api_key_env, now) {
+                    Some(credential) => {
+                        runnable += 1;
+                        attempts_plan.push(PreparedAttempt::Run {
+                            model_override: Some(TaskModelOverride {
+                                api_base: candidate.api_base.clone(),
+                                model: candidate.model.clone(),
+                                provider: candidate.provider.clone(),
+                                api_key_env: candidate.api_key_env.clone(),
+                            }),
+                            candidate: candidate.clone(),
+                            credential,
+                        });
+                    }
+                    None => attempts_plan.push(PreparedAttempt::Skipped(candidate.clone())),
+                }
+            }
+            if runnable == 0 {
+                let mut frames = vec![accepted];
+                frames.push(self.finish_local_failure(
+                    &task_id,
+                    &request_id,
+                    &slot_id,
+                    &base_session_dir,
+                    "credential unavailable or expired",
+                    now,
+                )?);
+                frames.push(self.capacity_frame(now));
+                return Ok(frames);
+            }
+        }
         let config = TaskDriverConfig {
             rungvx: runner,
             image,
@@ -1377,40 +1520,147 @@ impl Supervisor {
             api_key_env: manifest.model.api_key_env.clone(),
             host_ca_certs: true,
         };
-        let spec = TaskSpec {
-            session_dir: session_dir.clone(),
-            envelope_line: assign.envelope.clone(),
-            gateway_key: assign.gateway_key.clone(),
-            credential: Some(credential),
-            deadline: Duration::from_millis(assign.deadline_ms.max(1) as u64),
-        };
         let (cancel_tx, cancel_rx) = oneshot::channel();
         self.cancels.insert(task_id.clone(), cancel_tx);
         let tx = self.worker_tx.clone();
-        let started_task = task_id.clone();
-        let started_tx = tx.clone();
-        let on_started: Box<dyn FnOnce() + Send> = Box::new(move || {
-            let _ = started_tx.send(WorkerEvent::TaskStarted {
-                task_id: started_task,
-            });
-        });
-        let (done_task, done_request, done_slot, done_session) = (
-            task_id.clone(),
-            request_id.clone(),
-            slot_id.clone(),
-            session_dir.display().to_string(),
-        );
+        let started_task_id = task_id.clone();
+        let (done_task, done_request, done_slot) =
+            (task_id.clone(), request_id.clone(), slot_id.clone());
+        let deadline_ms = assign.deadline_ms.max(1) as u64;
+        let envelope_line = assign.envelope.clone();
+        let gateway_key = assign.gateway_key.clone();
         let executor = self.executor.clone();
         tokio::spawn(async move {
-            let result = executor
-                .run(config, spec, cancel_rx, Some(on_started))
-                .await;
+            let total_deadline = tokio::time::Instant::now() + Duration::from_millis(deadline_ms);
+            let mut attempts_meta: Vec<ModelAttemptSummary> = Vec::new();
+            let mut final_result: Result<RunCapture, String> =
+                Err("no model candidate executed".to_owned());
+            let mut final_session_dir = base_session_dir.clone();
+            let mut started_sent = false;
+            let mut cancel_pending = true;
+            let mut cancel_rx = cancel_rx;
+            for (index, attempt) in attempts_plan.into_iter().enumerate() {
+                match attempt {
+                    PreparedAttempt::Skipped(candidate) => {
+                        attempts_meta.push(ModelAttemptSummary {
+                            model_id: candidate.model_id,
+                            model: candidate.model,
+                            provider: candidate.provider,
+                            exit_code: -1,
+                            elapsed_ms: 0,
+                            timed_out: false,
+                            cancelled: false,
+                            status: "skipped_credential".to_owned(),
+                        });
+                    }
+                    PreparedAttempt::Run {
+                        candidate,
+                        credential,
+                        model_override,
+                    } => {
+                        if cancel_pending {
+                            match cancel_rx.try_recv() {
+                                Ok(()) | Err(oneshot::error::TryRecvError::Closed) => {
+                                    cancel_pending = false;
+                                }
+                                Err(oneshot::error::TryRecvError::Empty) => {}
+                            }
+                        }
+                        if !cancel_pending {
+                            break;
+                        }
+                        let remaining =
+                            total_deadline.saturating_duration_since(tokio::time::Instant::now());
+                        if remaining.is_zero() {
+                            break;
+                        }
+                        let attempt_dir = base_session_dir.join(format!("attempt-{index}"));
+                        final_session_dir = attempt_dir.clone();
+                        let spec = TaskSpec {
+                            session_dir: attempt_dir,
+                            envelope_line: envelope_line.clone(),
+                            gateway_key: gateway_key.clone(),
+                            credential: Some(credential),
+                            deadline: remaining,
+                            model_override,
+                        };
+                        let (child_cancel_tx, child_cancel_rx) = oneshot::channel();
+                        let on_started: Option<Box<dyn FnOnce() + Send>> = if !started_sent {
+                            started_sent = true;
+                            let started_tx = tx.clone();
+                            let started_task = started_task_id.clone();
+                            Some(Box::new(move || {
+                                let _ = started_tx.send(WorkerEvent::TaskStarted {
+                                    task_id: started_task,
+                                });
+                            }))
+                        } else {
+                            None
+                        };
+                        let started_at = std::time::Instant::now();
+                        let result = {
+                            let run =
+                                executor.run(config.clone(), spec, child_cancel_rx, on_started);
+                            tokio::pin!(run);
+                            tokio::select! {
+                                res = &mut run => res,
+                                _ = &mut cancel_rx => {
+                                    cancel_pending = false;
+                                    let _ = child_cancel_tx.send(());
+                                    run.await
+                                }
+                            }
+                        };
+                        let elapsed_ms = started_at.elapsed().as_millis() as u64;
+                        let (exit_code, timed_out, cancelled, succeeded) = match &result {
+                            Ok(capture) => (
+                                if capture.timed_out {
+                                    -1
+                                } else {
+                                    capture.exit_code
+                                },
+                                capture.timed_out,
+                                capture.cancelled || !cancel_pending,
+                                capture.exit_code == 0
+                                    && !capture.timed_out
+                                    && !capture.cancelled
+                                    && cancel_pending,
+                            ),
+                            Err(_) => (-1, false, !cancel_pending, false),
+                        };
+                        let status = if succeeded {
+                            "succeeded"
+                        } else if cancelled {
+                            "cancelled"
+                        } else if timed_out {
+                            "timed_out"
+                        } else {
+                            "failed"
+                        };
+                        attempts_meta.push(ModelAttemptSummary {
+                            model_id: candidate.model_id,
+                            model: candidate.model,
+                            provider: candidate.provider,
+                            exit_code,
+                            elapsed_ms,
+                            timed_out,
+                            cancelled,
+                            status: status.to_owned(),
+                        });
+                        final_result = result;
+                        if succeeded || cancelled || timed_out {
+                            break;
+                        }
+                    }
+                }
+            }
             let _ = tx.send(WorkerEvent::TaskDone {
                 task_id: done_task,
                 request_id: done_request,
                 slot_id: done_slot,
-                session_dir: done_session,
-                result,
+                session_dir: final_session_dir.display().to_string(),
+                result: final_result,
+                attempts: attempts_meta,
             });
         });
         Ok(vec![accepted])
@@ -1590,10 +1840,15 @@ impl Supervisor {
                 slot_id,
                 session_dir,
                 result,
+                attempts,
             } => {
                 let _ = self.cancels.remove(&task_id);
                 let _ = self.pool.release(&slot_id, now);
                 let cancelled = self.cancel_requested.remove(&task_id);
+                if let Some(mut record) = self.tasks.get(&task_id).cloned() {
+                    record.session_dir = Some(session_dir.clone());
+                    let _ = self.tasks.put(record);
+                }
                 let dir = Path::new(&session_dir);
                 let artifacts = collect_artifacts(dir).unwrap_or_default();
                 if cancelled {
@@ -1640,7 +1895,8 @@ impl Supervisor {
                 let redact = |text: String| self.creds.redact(&text, secret_refs.last().copied());
                 let terminal_line = terminal_line.map(&redact);
                 let result_head = redact(result_head);
-                let meta = meta.map(|value| redact_json(&redact, value));
+                let meta =
+                    attach_model_attempts(meta, &attempts).map(|value| redact_json(&redact, value));
                 let body = TaskFinished {
                     task_id: task_id.clone(),
                     request_id: request_id.clone(),
@@ -1690,6 +1946,53 @@ impl Supervisor {
             )],
         }
     }
+}
+
+fn attach_model_attempts(meta: Option<Value>, attempts: &[ModelAttemptSummary]) -> Option<Value> {
+    if attempts.is_empty() {
+        return meta;
+    }
+    let attempts_value = serde_json::to_value(attempts).ok()?;
+    match meta {
+        Some(Value::Object(mut map)) => {
+            map.insert("model_attempts".to_owned(), attempts_value);
+            Some(Value::Object(map))
+        }
+        Some(other) => Some(json!({
+            "result": other,
+            "model_attempts": attempts_value
+        })),
+        None => Some(json!({"model_attempts": attempts_value})),
+    }
+}
+
+fn valid_task_candidates(models: &[TaskModelCandidate]) -> bool {
+    if models.len() > 20 {
+        return false;
+    }
+    models.iter().all(|candidate| {
+        let base_ok = (candidate.api_base.starts_with("https://")
+            || candidate.api_base.starts_with("http://"))
+            && !candidate
+                .api_base
+                .chars()
+                .any(|ch| ch.is_whitespace() || ch.is_control());
+        let provider_ok = matches!(
+            candidate.provider.as_str(),
+            "openai-responses" | "openai-chat" | "anthropic"
+        );
+        let env = candidate.api_key_env.as_bytes();
+        let env_ok = !env.is_empty()
+            && (env[0].is_ascii_alphabetic() || env[0] == b'_')
+            && env
+                .iter()
+                .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || *byte == b'_');
+        base_ok
+            && provider_ok
+            && env_ok
+            && !candidate.model.trim().is_empty()
+            && candidate.model.len() <= 256
+    })
 }
 
 fn redact_json(redact: &impl Fn(String) -> String, value: Value) -> Value {
@@ -1749,6 +2052,7 @@ mod tests {
     use fh_protocol::manifest::{Artifact, Manifest, ModelConfig};
     use fh_protocol::sign::{
         control_signing_domain, sign_bytes, signing_public_key_hex, task_assign_domain,
+        task_assign_domain_with_models,
     };
     use sha2::{Digest, Sha256};
 
@@ -1802,6 +2106,12 @@ mod tests {
     }
 
     async fn fixture() -> (tempfile::TempDir, Supervisor, String, String) {
+        fixture_with_executor(None).await
+    }
+
+    async fn fixture_with_executor(
+        executor: Option<Arc<dyn TaskExecutor>>,
+    ) -> (tempfile::TempDir, Supervisor, String, String) {
         let dir = tempfile::tempdir().unwrap();
         let paths = RuntimePaths::new(dir.path());
         paths.ensure_layout().unwrap();
@@ -1820,7 +2130,15 @@ mod tests {
                 .activate("gvx-test", 1, &sched_pub, 10, false)
                 .unwrap();
         }
-        let mut sup = Supervisor::open(paths).await.unwrap();
+        let mut sup = Supervisor::open_with_options(
+            paths,
+            NodeOptions {
+                extra_root_der: None,
+                executor,
+            },
+        )
+        .await
+        .unwrap();
         sup.conn_id = "conn-1".into();
         sup.scheduler_pub = sched_pub;
         sup.task_pub = task_pub;
@@ -2002,5 +2320,407 @@ mod tests {
         let out = sup.handle_frame(reused, now).await.unwrap();
         assert_eq!(out[0].frame_kind(), Some(FrameKind::LeaseRenewAck));
         assert_eq!(out[0].body["expires_at"], now + 90_000);
+    }
+
+    #[derive(Clone)]
+    enum ScriptOutcome {
+        Exit(i32),
+        Err(String),
+        Hang,
+    }
+
+    struct RecordedCall {
+        env: String,
+        api_base: Option<String>,
+        session_dir: std::path::PathBuf,
+    }
+
+    struct ScriptExecutor {
+        outcomes: Arc<std::sync::Mutex<std::collections::VecDeque<ScriptOutcome>>>,
+        calls: Arc<std::sync::Mutex<Vec<RecordedCall>>>,
+    }
+
+    impl ScriptExecutor {
+        fn new(
+            outcomes: Vec<ScriptOutcome>,
+        ) -> (Arc<Self>, Arc<std::sync::Mutex<Vec<RecordedCall>>>) {
+            let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let executor = Arc::new(Self {
+                outcomes: Arc::new(std::sync::Mutex::new(outcomes.into())),
+                calls: calls.clone(),
+            });
+            (executor, calls)
+        }
+    }
+
+    impl TaskExecutor for ScriptExecutor {
+        fn run(
+            &self,
+            config: TaskDriverConfig,
+            spec: TaskSpec,
+            cancel: oneshot::Receiver<()>,
+            on_started: Option<Box<dyn FnOnce() + Send>>,
+        ) -> Pin<Box<dyn Future<Output = Result<RunCapture, String>> + Send + 'static>> {
+            let env = spec
+                .model_override
+                .as_ref()
+                .map(|m| m.api_key_env.clone())
+                .unwrap_or_else(|| config.api_key_env.clone());
+            let api_base = spec.model_override.as_ref().map(|m| m.api_base.clone());
+            let session_dir = spec.session_dir.clone();
+            self.calls.lock().unwrap().push(RecordedCall {
+                env,
+                api_base,
+                session_dir,
+            });
+            let outcome = self
+                .outcomes
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(ScriptOutcome::Err("no scripted outcome".into()));
+            Box::pin(async move {
+                if let Some(callback) = on_started {
+                    callback();
+                }
+                match outcome {
+                    ScriptOutcome::Exit(code) => Ok(RunCapture {
+                        exit_code: code,
+                        terminal_line: Some(format!("exit-{code}")),
+                        result_head: format!("result-{code}"),
+                        meta: Some(json!({"candidate": true})),
+                        elapsed_ms: 1,
+                        cancelled: false,
+                        timed_out: false,
+                    }),
+                    ScriptOutcome::Err(message) => Err(message),
+                    ScriptOutcome::Hang => {
+                        let _ = cancel.await;
+                        Ok(RunCapture {
+                            exit_code: -1,
+                            terminal_line: None,
+                            result_head: String::new(),
+                            meta: None,
+                            elapsed_ms: 1,
+                            cancelled: true,
+                            timed_out: false,
+                        })
+                    }
+                }
+            })
+        }
+    }
+
+    fn two_model_candidates() -> Value {
+        json!([
+            {"model_id": 13, "provider_id": 2, "api_base": "https://a.example/v1", "model": "m1", "provider": "openai-responses", "api_key_env": "ENV_A"},
+            {"model_id": 12, "provider_id": 3, "api_base": "https://b.example/v1", "model": "m2", "provider": "anthropic", "api_key_env": "ENV_B"}
+        ])
+    }
+
+    fn assign_frame_with_models(
+        task_seed: &str,
+        task_id: &str,
+        request_id: &str,
+        conn_id: &str,
+        envelope: &str,
+        models: &Value,
+    ) -> Frame {
+        let ts = now_ms();
+        let domain = task_assign_domain_with_models(
+            task_id,
+            "gvx-test",
+            1,
+            conn_id,
+            envelope,
+            "gw-key",
+            ts,
+            30_000,
+            request_id,
+            Some(models),
+        )
+        .unwrap();
+        let sig = sign_bytes(task_seed, domain.as_bytes()).unwrap();
+        let body = json!({
+            "task_id": task_id, "request_id": request_id, "backend_id": "gvx-test",
+            "revision": 1, "conn_id": conn_id, "envelope": envelope, "gateway_key": "gw-key",
+            "deadline_ms": 30_000, "ts": ts, "sig": sig, "models": models
+        });
+        Frame::new(FrameKind::TaskAssign, fresh_mid(), ts, None, body)
+    }
+
+    async fn drain_terminal_frames(sup: &mut Supervisor) -> Vec<Frame> {
+        loop {
+            let event = tokio::time::timeout(Duration::from_secs(5), sup.worker_rx.recv())
+                .await
+                .expect("worker event timeout")
+                .expect("worker channel closed");
+            let frames = sup.handle_worker(event).await;
+            if frames.iter().any(|frame| {
+                matches!(
+                    frame.frame_kind(),
+                    Some(FrameKind::TaskFinished) | Some(FrameKind::TaskCancelled)
+                )
+            }) {
+                return frames;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn assign_models_fall_back_in_order_and_record_non_secret_attempts() {
+        let (executor, calls) =
+            ScriptExecutor::new(vec![ScriptOutcome::Exit(2), ScriptOutcome::Exit(0)]);
+        let (_dir, mut sup, _sched, task_seed) = fixture_with_executor(Some(executor)).await;
+        let now = now_ms();
+        sup.creds
+            .install("ENV_A", SecretString::new("secret-a-value"), now + 100_000);
+        sup.creds
+            .install("ENV_B", SecretString::new("secret-b-value"), now + 100_000);
+        let envelope = r#"{"v":1,"id":"t_multi","kind":"task"}"#;
+        let models = two_model_candidates();
+        let frame = assign_frame_with_models(
+            &task_seed,
+            "t_multi",
+            "req-multi",
+            "conn-1",
+            envelope,
+            &models,
+        );
+        let out = sup.handle_frame(frame, now).await.unwrap();
+        assert_eq!(out[0].frame_kind(), Some(FrameKind::TaskAccepted));
+
+        let frames = drain_terminal_frames(&mut sup).await;
+        let finished = frames
+            .iter()
+            .find(|frame| frame.frame_kind() == Some(FrameKind::TaskFinished))
+            .expect("task.finished");
+        assert_eq!(finished.body["exit_code"], 0);
+        assert_eq!(finished.body["terminal_line"], "exit-0");
+        let attempts = finished.body["meta"]["model_attempts"].as_array().unwrap();
+        assert_eq!(attempts.len(), 2);
+        assert_eq!(attempts[0]["model_id"], 13);
+        assert_eq!(attempts[0]["status"], "failed");
+        assert_eq!(attempts[0]["exit_code"], 2);
+        assert_eq!(attempts[1]["model_id"], 12);
+        assert_eq!(attempts[1]["status"], "succeeded");
+        assert_eq!(attempts[1]["exit_code"], 0);
+        assert_eq!(finished.body["meta"]["candidate"], true);
+        let text = finished.body.to_string();
+        assert!(!text.contains("secret-a-value"));
+        assert!(!text.contains("secret-b-value"));
+
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].env, "ENV_A");
+        assert_eq!(calls[0].api_base.as_deref(), Some("https://a.example/v1"));
+        assert_eq!(calls[1].env, "ENV_B");
+        assert_eq!(calls[1].api_base.as_deref(), Some("https://b.example/v1"));
+        assert_ne!(calls[0].session_dir, calls[1].session_dir);
+        assert_eq!(
+            sup.tasks.get("t_multi").unwrap().session_dir.as_deref(),
+            Some(calls[1].session_dir.to_string_lossy().as_ref())
+        );
+        drop(calls);
+        assert!(sup.pool.capacity("gvx-test", 1).unwrap().free == 1);
+    }
+
+    #[tokio::test]
+    async fn assign_models_all_failed_returns_last_failure() {
+        let (executor, calls) = ScriptExecutor::new(vec![
+            ScriptOutcome::Exit(3),
+            ScriptOutcome::Err("boom".into()),
+        ]);
+        let (_dir, mut sup, _sched, task_seed) = fixture_with_executor(Some(executor)).await;
+        let now = now_ms();
+        sup.creds
+            .install("ENV_A", SecretString::new("secret-a-value"), now + 100_000);
+        sup.creds
+            .install("ENV_B", SecretString::new("secret-b-value"), now + 100_000);
+        let envelope = r#"{"v":1,"id":"t_fail","kind":"task"}"#;
+        let frame = assign_frame_with_models(
+            &task_seed,
+            "t_fail",
+            "req-fail",
+            "conn-1",
+            envelope,
+            &two_model_candidates(),
+        );
+        sup.handle_frame(frame, now).await.unwrap();
+        let frames = drain_terminal_frames(&mut sup).await;
+        let finished = frames
+            .iter()
+            .find(|frame| frame.frame_kind() == Some(FrameKind::TaskFinished))
+            .unwrap();
+        assert_eq!(finished.body["exit_code"], -1);
+        let attempts = finished.body["meta"]["model_attempts"].as_array().unwrap();
+        assert_eq!(attempts.len(), 2);
+        assert!(attempts.iter().all(|a| a["status"] == "failed"));
+        assert_eq!(calls.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn assign_models_skip_missing_credentials_and_require_one_runnable() {
+        let (executor, calls) = ScriptExecutor::new(vec![ScriptOutcome::Exit(0)]);
+        let (_dir, mut sup, _sched, task_seed) = fixture_with_executor(Some(executor)).await;
+        let now = now_ms();
+        sup.creds
+            .install("ENV_B", SecretString::new("secret-b-value"), now + 100_000);
+        let envelope = r#"{"v":1,"id":"t_skip","kind":"task"}"#;
+        let frame = assign_frame_with_models(
+            &task_seed,
+            "t_skip",
+            "req-skip",
+            "conn-1",
+            envelope,
+            &two_model_candidates(),
+        );
+        sup.handle_frame(frame, now).await.unwrap();
+        let frames = drain_terminal_frames(&mut sup).await;
+        let finished = frames
+            .iter()
+            .find(|frame| frame.frame_kind() == Some(FrameKind::TaskFinished))
+            .unwrap();
+        let attempts = finished.body["meta"]["model_attempts"].as_array().unwrap();
+        assert_eq!(attempts[0]["status"], "skipped_credential");
+        assert_eq!(attempts[1]["status"], "succeeded");
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        sup.creds.clear();
+
+        let envelope = r#"{"v":1,"id":"t_none","kind":"task"}"#;
+        let frame = assign_frame_with_models(
+            &task_seed,
+            "t_none",
+            "req-none",
+            "conn-1",
+            envelope,
+            &two_model_candidates(),
+        );
+        let out = sup.handle_frame(frame, now_ms()).await.unwrap();
+        assert_eq!(out[0].frame_kind(), Some(FrameKind::TaskAccepted));
+        assert_eq!(out[1].frame_kind(), Some(FrameKind::TaskFinished));
+        assert_eq!(out[1].body["exit_code"], -1);
+        assert_eq!(calls.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn assign_models_cancel_stops_fallback_attempts() {
+        let (executor, calls) =
+            ScriptExecutor::new(vec![ScriptOutcome::Hang, ScriptOutcome::Exit(0)]);
+        let (_dir, mut sup, sched_seed, task_seed) = fixture_with_executor(Some(executor)).await;
+        let now = now_ms();
+        sup.creds
+            .install("ENV_A", SecretString::new("secret-a-value"), now + 100_000);
+        sup.creds
+            .install("ENV_B", SecretString::new("secret-b-value"), now + 100_000);
+        let envelope = r#"{"v":1,"id":"t_cancel","kind":"task"}"#;
+        let frame = assign_frame_with_models(
+            &task_seed,
+            "t_cancel",
+            "req-cancel",
+            "conn-1",
+            envelope,
+            &two_model_candidates(),
+        );
+        sup.handle_frame(frame, now).await.unwrap();
+        let started = tokio::time::timeout(Duration::from_secs(5), sup.worker_rx.recv())
+            .await
+            .expect("task started timeout")
+            .unwrap();
+        let started_frames = sup.handle_worker(started).await;
+        assert!(
+            started_frames
+                .iter()
+                .any(|f| f.frame_kind() == Some(FrameKind::TaskStarted))
+        );
+        let cancel = signed_control(
+            &sched_seed,
+            "task.cancel",
+            json!({"task_id": "t_cancel", "request_id": "req-cancel", "reason": "test"}),
+        );
+        sup.handle_frame(cancel, now_ms()).await.unwrap();
+        let frames = drain_terminal_frames(&mut sup).await;
+        assert!(
+            frames
+                .iter()
+                .any(|f| f.frame_kind() == Some(FrameKind::TaskCancelled))
+        );
+        assert_eq!(calls.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn assign_rejects_unsupported_model_candidates_before_reserving_slot() {
+        let (_dir, mut sup, _sched, task_seed) = fixture().await;
+        let envelope = r#"{"v":1,"id":"t_bad","kind":"task"}"#;
+        let bad_models = json!([
+            {"model_id": 9, "provider_id": 4, "api_base": "https://g.example/v1", "model": "gemini", "provider": "google-gemini", "api_key_env": "K_G"}
+        ]);
+        let frame = assign_frame_with_models(
+            &task_seed,
+            "t_bad",
+            "req-bad-models",
+            "conn-1",
+            envelope,
+            &bad_models,
+        );
+        let out = sup.handle_frame(frame, now_ms()).await.unwrap();
+        assert_eq!(out[0].frame_kind(), Some(FrameKind::TaskReject));
+        assert_eq!(out[0].body["reason"], "invalid_task_models");
+        assert_eq!(sup.pool.capacity("gvx-test", 1).unwrap().busy, 0);
+        assert!(sup.tasks.get("t_bad").is_none());
+    }
+
+    #[tokio::test]
+    async fn high_water_scale_up_requires_sustain_resets_window_and_respects_cap() {
+        let (_dir, mut sup, _sched, _task_seed) = fixture_with_executor(None).await;
+        sup.policy = ScalePolicy {
+            max_slots: 3,
+            high_water_percent: 70,
+            sustain_ms: 10,
+            idle_timeout_ms: 60_000,
+        };
+        let t0 = 1_000;
+        let s1 = sup.pool.reserve("gvx-test", 1, "task-1", t0).unwrap();
+        assert_eq!(s1.as_deref(), Some("slot-1"));
+        assert_eq!(sup.maybe_scale_active(t0), None);
+        assert_eq!(sup.maybe_scale_active(t0 + 5), None);
+        assert_eq!(sup.maybe_scale_active(t0 + 11).as_deref(), Some("slot-2"));
+        let cap = sup.pool.capacity("gvx-test", 1).unwrap();
+        assert_eq!((cap.total, cap.busy, cap.free), (2, 1, 1));
+
+        let s2 = sup.pool.reserve("gvx-test", 1, "task-2", t0 + 11).unwrap();
+        assert_eq!(s2.as_deref(), Some("slot-2"));
+        assert_eq!(sup.maybe_scale_active(t0 + 12), None);
+        assert_eq!(sup.maybe_scale_active(t0 + 20), None);
+        assert_eq!(sup.maybe_scale_active(t0 + 22).as_deref(), Some("slot-3"));
+        let s3 = sup.pool.reserve("gvx-test", 1, "task-3", t0 + 22).unwrap();
+        assert_eq!(s3.as_deref(), Some("slot-3"));
+        assert_eq!(sup.pool.capacity("gvx-test", 1).unwrap().total, 3);
+        assert_eq!(sup.maybe_scale_active(t0 + 40), None);
+
+        for slot in [s1, s2, s3] {
+            if let Some(id) = slot {
+                sup.pool.release(&id, t0 + 50).unwrap();
+            }
+        }
+        assert_eq!(sup.pool.capacity("gvx-test", 1).unwrap().busy, 0);
+        assert_eq!(sup.maybe_scale_active(t0 + 51), None);
+        assert!(sup.scale_high_key.is_none());
+        assert!(sup.scale_high_since_ms.is_none());
+
+        sup.policy.max_slots = 4;
+        for (i, task) in ["task-4", "task-5", "task-6"].iter().enumerate() {
+            let slot = sup
+                .pool
+                .reserve("gvx-test", 1, task, 2_000 + i as i64)
+                .unwrap();
+            assert!(slot.is_some());
+        }
+        assert_eq!(sup.maybe_scale_active(2_000), None);
+        sup.scale_high_key = Some(("stale-backend".to_owned(), 9));
+        assert_eq!(sup.maybe_scale_active(2_010), None);
+        assert_eq!(sup.scale_high_key, Some(("gvx-test".to_owned(), 1)));
+        assert_eq!(sup.scale_high_since_ms, Some(2_010));
+        assert_eq!(sup.maybe_scale_active(2_021).as_deref(), Some("slot-4"));
     }
 }

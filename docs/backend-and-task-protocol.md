@@ -135,6 +135,7 @@
 6. 容器里的 freehand-mbt 仍从环境变量读 apikey，行为与现有 E2E 完全一致；通讯器不向容器下发调度器连接 apikey。
 7. apikey 值只存在于「调度器 → 通讯器内存 → 本次任务 SpawnRequest.env → 容器环境变量」这条链上，不进 argv、不进 `manifest.json`、不进日志、不进 stderr/进度行。
 8. 调度器轮换 apikey 时发新的 `model.credential`，通讯器更新内存 map，下一次任务生效，已运行任务不受影响。
+9. **任务级模型候选（D-038）**：`task.assign.models` 非空时，调度器在发送 `task.assign` 之前按候选顺序为涉及的 provider 发送 `model.credential` 帧（`api_key_env = WORLDTODO_PROVIDER_<provider_id>_API_KEY`，值为该供应商 API Key，仅驻留连接内存）。通讯器按顺序尝试候选，每次尝试将 `api_base/api_key_env` 等覆盖写入本次 `attempt-N/config.json`（保留 `effective/config.json` 模板中的 params），并通过 `rungvx -e <api_key_env>` 仅向本次子进程注入对应凭据；`TaskAssign.models` 为空时继续使用 `manifest.model` 单一候选与既有 `MODEL_API_KEY` 链路。
 
 ### 2.3 制品传输：HTTPS 下载票据为主，wss 分块为兜底
 **为什么不让大制品走 wss**：现有 chunked 方案把二进制 base64 后塞进 JSON 帧，在 10k 规模有三个硬伤：(1) WebSocket 是保序 TCP，一个 tar 的下载会队头阻塞同连接上的 task.assign / lease.renew；(2) base64 +33% 带宽，每 256 KiB 一次 JSON 解析与编解码；(3) 所有字节流经连接网关，网关带宽成为分发瓶颈，且无法用 CDN 缓存。
@@ -236,8 +237,16 @@ task_id + "|" + backend_id + "|" + revision + "|" + conn_id + "|" + sha256(inner
 
 把 `backend_id`/`revision`/`conn_id`/内层摘要/`gateway_key`/`ts`/`deadline_ms` 签进去：前三者防改投到别的后端、revision 或通讯器；`conn_id` 是握手派生的目标鉴权身份，防同一签名任务跨通讯器重放（request_id LRU 是每机本地的）；`gateway_key` 决定工作负载验签公钥，替换会造成定向 `bad_signature`；`ts` 是签发时刻供新鲜度校验；`deadline_ms` 影响误杀/僵尸任务，必须防篡改。
 
+**可选模型候选签名扩展（D-038）**：当 `task.assign.body` 含非空 `models` 数组时，在上述 9 段域末尾追加 `"|" + sha256(canonical_json(models))`（对象键 ASCII 字典序、无空白、数组保序、整数数字）。`models` 缺失、`null` 或空数组时签名域与 v1 逐字节一致。`models` 元素为 `{model_id, provider_id, api_base, model, provider, api_key_env}`（非敏感，不含 key）；由于整段哈希纳入签名，篡改任一候选字段（尤其 `api_base`）或候选顺序都会导致 `bad_assign_signature`。
+
 ### 3.2 任务下发
-`task.assign.body`：`{task_id, request_id, backend_id, revision, conn_id, envelope, gateway_key, deadline_ms, sig, ts}`——**不含 `sandbox`**，执行器由通讯器按 §3.9 本地选择；`conn_id` 必须是目标通讯器的鉴权身份。
+`task.assign.body`：`{task_id, request_id, backend_id, revision, conn_id, envelope, gateway_key, deadline_ms, sig, ts, models?}`——**不含 `sandbox`**，执行器由通讯器按 §3.9 本地选择；`conn_id` 必须是目标通讯器的鉴权身份。`models` 为可选有序候选数组（见 §3.1 签名扩展）。
+
+**有序模型候选与失败降级**：
+- 候选校验：`provider` 仅允许 `openai-responses` / `openai-chat` / `anthropic`；`api_base` 必须以 `http://` 或 `https://` 开头且无空白/控制字符；`api_key_env` 必须为合法环境变量名；候选最多 20 个。任一非法时在预留容量前回 `task.reject {reason:"invalid_task_models"}`。
+- 凭据：按候选顺序检查通讯器内存中未过期的 `model.credential`；缺失/过期候选跳过并记入 `model_attempts`（`status:"skipped_credential"`）；全部候选无可执行凭据且无默认回退时本地 `task.finished`（`exit_code=-1`，归还容量）。
+- 顺序执行：每个候选使用独立会话子目录 `sessions/<task>/<request>/attempt-<index>`；`deadline_ms` 是整个任务的总时限，切换模型不重置；收到 `task.cancel` 或总 deadline 到期立即停止后续尝试。一次尝试 `exit_code==0` 且未取消/未超时即成功并停止；非零退出或启动错误则继续下一候选；全部失败以最后一次尝试结果回报。
+- 结果：`task.finished.meta` 合入 `model_attempts:[{model_id, model, provider, exit_code, elapsed_ms, timed_out, cancelled, status}]`（绝不含凭据值）；`TaskRecord.session_dir` 指向最终尝试目录，上传/收集制品使用该目录。`models` 缺失或空数组时等价于单一 `manifest.model` 候选，沿用 v1 行为（缺凭据立即本地失败）。
 - `envelope` 是原始 v1 信封字符串；`gateway_key` 是任务公钥（工作负载验签用），**不是私钥**，且已纳入外层签名域。
 - **id 绑定（硬约束）**：调度器必须令 `task_id` 等于内层信封的 `id`（工作负载 `t_...`）。通讯器验外层签名后必须解析 `envelope` 并比对 `envelope.id == task_id`，不等则 `task.reject {reason:"task_id_mismatch"}`。这样 `task.finished` 的 `task_id` 才能直接作为四路核对的 `expected_id`（`crates/task/src/lib.rs` 的 `Crosscheck.expected_id`）。
 - 通讯器验外层签名 → 校验 `conn_id == 本机 conn_id`（否则 `unauthorized`）→ 检查 revision 对应 backend **已安装且未 retired**（否则 `revision_retired`；与全局 active 是否一致无关）→ 本地挑一个 `free` 且 `bound_revision == revision` 的执行器（§3.9，无则 `no_capacity`）→ 检查 `request_id` 未在本机 LRU 中 → 校验 id 绑定 → 再驱动 gvx_backend 执行 `run_task(envelope_line)`，并把选中的执行器名写进 `task.accepted.sandbox`。
@@ -252,6 +261,7 @@ task_id + "|" + backend_id + "|" + revision + "|" + conn_id + "|" + sha256(inner
 - `envelope_id` = 内层信封 `id`（与 `task_id` 相等，冗余携带便于核对与排障）。
 - `session_digest` = 对按 role 排序的 `role + ":" + artifact_digest` 拼接串取 sha256（artifacts 见 §3.4）；`elapsed_ms` = `run_capture` 从发起到返回的墙钟毫秒。两者是新增采集字段——现有 `TaskRun`（`crates/gateway/src/lib.rs`）只有 `exit_code/terminal_line/result_head/meta`，必须扩展结构后才能上报。
 - 调度器做权威四路核对（终态信封 / 退出码 / `result.md` 首行 / `meta.json`），`expected_id` 取 `task_id`；通讯器的本地预检只用于早期提示，不作为裁决。
+- 任务级模型候选的尝试摘要附加在 `meta.model_attempts`；`meta` 原有字段与凭据脱敏规则保持不变（任何凭据值不得出现在 `meta`、`terminal_line`、`result_head` 或落盘制品中）。
 
 ### 3.4 执行状态、进度与结果的采集和上行
 

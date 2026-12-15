@@ -18,6 +18,14 @@ pub struct TaskDriverConfig {
     pub host_ca_certs: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskModelOverride {
+    pub api_base: String,
+    pub model: String,
+    pub provider: String,
+    pub api_key_env: String,
+}
+
 #[derive(Debug)]
 pub struct TaskSpec {
     pub session_dir: PathBuf,
@@ -25,6 +33,7 @@ pub struct TaskSpec {
     pub gateway_key: String,
     pub credential: Option<SecretString>,
     pub deadline: Duration,
+    pub model_override: Option<TaskModelOverride>,
 }
 
 #[derive(Debug)]
@@ -100,8 +109,13 @@ pub fn build_args(config: &TaskDriverConfig, spec: &TaskSpec) -> Vec<String> {
         "/session".to_owned(),
     ];
     if spec.credential.is_some() {
+        let env = spec
+            .model_override
+            .as_ref()
+            .map(|model| model.api_key_env.as_str())
+            .unwrap_or(config.api_key_env.as_str());
         args.push("-e".to_owned());
-        args.push(config.api_key_env.clone());
+        args.push(env.to_owned());
     }
     if config.host_ca_certs {
         args.push("-host-ca-certs".to_owned());
@@ -161,6 +175,9 @@ pub async fn run_task(
             fs::copy(&from, &to).map_err(|e| format!("seed {name}: {e}"))?;
         }
     }
+    if let Some(model) = &spec.model_override {
+        apply_model_override_to_config(&spec.session_dir.join("config.json"), model)?;
+    }
     let host_state = spec.session_dir.join(".state");
     fs::create_dir_all(&host_state).map_err(|e| format!("create task state dir: {e}"))?;
     let stdout_path = host_state.join("host-stdout.log");
@@ -168,8 +185,13 @@ pub async fn run_task(
     let stdout = fs::File::create(&stdout_path).map_err(|e| format!("create stdout log: {e}"))?;
     let stderr = fs::File::create(&stderr_path).map_err(|e| format!("create stderr log: {e}"))?;
 
+    let credential_env = spec
+        .model_override
+        .as_ref()
+        .map(|model| model.api_key_env.clone())
+        .unwrap_or_else(|| config.api_key_env.clone());
     let request_env = match &spec.credential {
-        Some(value) => vec![(config.api_key_env.clone(), value.expose().to_owned())],
+        Some(value) => vec![(credential_env, value.expose().to_owned())],
         None => Vec::new(),
     };
     let mut command = Command::new(&config.rungvx);
@@ -247,6 +269,41 @@ pub async fn run_task(
     })
 }
 
+/// Apply a per-attempt model override to the seeded session config.json while
+/// preserving template/effective params (reasoning effort, max turns, etc.).
+pub fn apply_model_override_to_config(
+    config_path: &Path,
+    model: &TaskModelOverride,
+) -> Result<(), String> {
+    let mut config = if config_path.exists() {
+        let bytes = fs::read(config_path).map_err(|e| format!("read session config.json: {e}"))?;
+        serde_json::from_slice::<serde_json::Value>(&bytes)
+            .map_err(|e| format!("session config.json: {e}"))?
+    } else {
+        serde_json::Value::Object(serde_json::Map::new())
+    };
+    let object = config
+        .as_object_mut()
+        .ok_or_else(|| "session config.json must be a JSON object".to_owned())?;
+    object.insert(
+        "api_base".into(),
+        serde_json::Value::String(model.api_base.clone()),
+    );
+    object.insert(
+        "model".into(),
+        serde_json::Value::String(model.model.clone()),
+    );
+    object.insert(
+        "provider".into(),
+        serde_json::Value::String(model.provider.clone()),
+    );
+    object.insert(
+        "api_key_env".into(),
+        serde_json::Value::String(model.api_key_env.clone()),
+    );
+    crate::storage::atomic_write_json(config_path, &config)
+}
+
 fn read_first_line(path: &Path) -> Result<String, String> {
     if !path.exists() {
         return Ok(String::new());
@@ -300,6 +357,7 @@ mod tests {
             gateway_key: "pub".into(),
             credential: Some(SecretString::new("secret-value")),
             deadline: Duration::from_secs(30),
+            model_override: None,
         }
     }
 
@@ -334,5 +392,45 @@ mod tests {
         let mut spec = spec();
         spec.credential = None;
         assert!(!build_args(&config(), &spec).join(" ").contains("-e "));
+    }
+
+    #[test]
+    fn model_override_uses_candidate_env_in_args_without_exposing_secret() {
+        let mut spec = spec();
+        spec.model_override = Some(TaskModelOverride {
+            api_base: "https://b.example/v1".into(),
+            model: "m2".into(),
+            provider: "anthropic".into(),
+            api_key_env: "CANDIDATE_KEY".into(),
+        });
+        let joined = build_args(&config(), &spec).join(" ");
+        assert!(joined.contains("-e CANDIDATE_KEY"));
+        assert!(!joined.contains("secret-value"));
+    }
+
+    #[test]
+    fn model_override_rewrites_config_json_and_preserves_params() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        fs::write(
+            &path,
+            r#"{"api_base":"https://old","model":"m1","provider":"openai-responses","api_key_env":"OLD","reasoning_effort":"high","max_turns":7}"#,
+        )
+        .unwrap();
+        let model = TaskModelOverride {
+            api_base: "https://b.example/v1".into(),
+            model: "m2".into(),
+            provider: "anthropic".into(),
+            api_key_env: "CANDIDATE_KEY".into(),
+        };
+        apply_model_override_to_config(&path, &model).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(value["api_base"], "https://b.example/v1");
+        assert_eq!(value["model"], "m2");
+        assert_eq!(value["provider"], "anthropic");
+        assert_eq!(value["api_key_env"], "CANDIDATE_KEY");
+        assert_eq!(value["reasoning_effort"], "high");
+        assert_eq!(value["max_turns"], 7);
+        assert!(!fs::read_to_string(&path).unwrap().contains("secret-value"));
     }
 }
