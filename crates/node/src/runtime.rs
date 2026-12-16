@@ -20,7 +20,7 @@ use fh_protocol::secret::SecretString;
 use fh_protocol::sign::{remove_confirm, verify_control_signature, verify_task_assign_signature};
 use serde_json::{Value, json};
 use sha2::Digest;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
@@ -96,6 +96,13 @@ enum WorkerEvent {
     TaskStarted {
         task_id: String,
     },
+    Progress {
+        task_id: String,
+        request_id: String,
+        attempt: u32,
+        snapshot: Value,
+        captured_at: i64,
+    },
     TaskDone {
         task_id: String,
         request_id: String,
@@ -103,6 +110,7 @@ enum WorkerEvent {
         session_dir: String,
         result: Result<RunCapture, String>,
         attempts: Vec<ModelAttemptSummary>,
+        attempt: u32,
     },
     Upload {
         task_id: String,
@@ -158,24 +166,22 @@ pub async fn run_node_with_options(
     supervisor.run().await
 }
 
-fn insert_progress_url(meta: Option<serde_json::Value>, url: String) -> serde_json::Value {
-    match meta {
-        Some(serde_json::Value::Object(mut map)) => {
-            map.insert("progress_url".to_owned(), serde_json::Value::String(url));
-            serde_json::Value::Object(map)
-        }
-        Some(other) => serde_json::json!({"progress_url": url, "meta": other}),
-        None => serde_json::json!({"progress_url": url}),
-    }
+struct PendingProgress {
+    request_id: String,
+    attempt: u32,
+    snapshot: Value,
+    ts: i64,
+    seq: u64,
+    turn: Option<Value>,
 }
 
-impl Drop for Supervisor {
-    fn drop(&mut self) {
-        for viewer in &mut self.progress_viewers {
-            let _ = viewer.child.kill();
-            let _ = viewer.child.wait();
-        }
+fn progress_batch_frame(items: Vec<TaskProgressItem>, now: i64) -> Option<Frame> {
+    if items.is_empty() {
+        return None;
     }
+    let body = serde_json::to_value(TaskProgressBatch { items }).ok()?;
+    let frame = Frame::new(FrameKind::TaskProgress, fresh_mid(), now, None, body);
+    frame.encode().ok().map(|_| frame)
 }
 
 struct Supervisor {
@@ -212,7 +218,9 @@ struct Supervisor {
     tls_root: Option<Vec<u8>>,
     executor: Arc<dyn TaskExecutor>,
     downloads: HashMap<(String, u64), DownloadTracker>,
-    progress_viewers: Vec<crate::progress::ProgressViewer>,
+    progress_pending: BTreeMap<String, PendingProgress>,
+    progress_seq: HashMap<String, u64>,
+    last_progress_flush_ms: i64,
 }
 
 #[derive(Default)]
@@ -274,6 +282,7 @@ impl Supervisor {
                     .map(|start| now.saturating_sub(start).max(0) as u64)
                     .unwrap_or(0),
                 artifacts,
+                progress: None,
             };
             let frame = Frame::new(
                 FrameKind::TaskFinished,
@@ -328,7 +337,9 @@ impl Supervisor {
             tls_root,
             executor,
             downloads: HashMap::new(),
-            progress_viewers: Vec::new(),
+            progress_pending: BTreeMap::new(),
+            progress_seq: HashMap::new(),
+            last_progress_flush_ms: 0,
         })
     }
 
@@ -733,11 +744,58 @@ impl Supervisor {
                 ));
             }
         }
+        frames.extend(self.take_progress_frames(now));
         for frame in frames {
             if sender.send(&frame).await.is_err() {
                 break;
             }
         }
+    }
+
+    fn take_progress_frames(&mut self, now: i64) -> Vec<Frame> {
+        if self.progress_pending.is_empty() {
+            return Vec::new();
+        }
+        if now.saturating_sub(self.last_progress_flush_ms)
+            < crate::progress::PROGRESS_POLL_MS as i64
+        {
+            return Vec::new();
+        }
+        self.last_progress_flush_ms = now;
+        let pending = std::mem::take(&mut self.progress_pending);
+        let items: Vec<TaskProgressItem> = pending
+            .into_iter()
+            .map(|(task_id, item)| TaskProgressItem {
+                task_id,
+                request_id: item.request_id,
+                seq: item.seq,
+                attempt: item.attempt,
+                kind: "snapshot".to_owned(),
+                ts: item.ts,
+                turn: item.turn,
+                snapshot: item.snapshot,
+            })
+            .collect();
+        let mut frames = Vec::new();
+        let mut batch: Vec<TaskProgressItem> = Vec::new();
+        for item in items {
+            if batch.len() >= crate::progress::PROGRESS_MAX_ITEMS {
+                frames.extend(progress_batch_frame(std::mem::take(&mut batch), now));
+            }
+            let mut candidate = batch.clone();
+            candidate.push(item.clone());
+            let size = serde_json::to_vec(&TaskProgressBatch { items: candidate })
+                .map(|bytes| bytes.len())
+                .unwrap_or(usize::MAX);
+            if !batch.is_empty() && size > crate::progress::PROGRESS_BATCH_TARGET_BYTES {
+                frames.extend(progress_batch_frame(std::mem::take(&mut batch), now));
+            }
+            batch.push(item);
+        }
+        if !batch.is_empty() {
+            frames.extend(progress_batch_frame(batch, now));
+        }
+        frames
     }
 
     async fn drain_workers(&mut self) -> Result<(), String> {
@@ -1100,12 +1158,24 @@ impl Supervisor {
                         }),
                     )]);
                 }
-                let missing: Vec<String> = manifest
-                    .artifacts
-                    .iter()
-                    .filter(|a| a.transport != "inline")
-                    .map(|a| format!("{}:{}", a.role, a.name))
-                    .collect();
+                // A reconnect re-offers the active backend. When this revision is
+                // already installed/active its staged copy is gone, so reporting
+                // non-inline artifacts as missing would trigger an impossible
+                // download.grant (manifest_staged fails). Report none missing.
+                let already_present = self
+                    .backend
+                    .record(&manifest.backend_id, manifest.revision)
+                    .is_some_and(|record| matches!(record.state.as_str(), "installed" | "active"));
+                let missing: Vec<String> = if already_present {
+                    Vec::new()
+                } else {
+                    manifest
+                        .artifacts
+                        .iter()
+                        .filter(|a| a.transport != "inline")
+                        .map(|a| format!("{}:{}", a.role, a.name))
+                        .collect()
+                };
                 Ok(vec![response(
                     FrameKind::BackendAccept,
                     now,
@@ -1767,6 +1837,7 @@ impl Supervisor {
                 Err("no model candidate executed".to_owned());
             let mut final_session_dir = base_session_dir.clone();
             let mut started_sent = false;
+            let mut final_attempt: u32 = 0;
             let mut cancel_pending = true;
             let mut cancel_rx = cancel_rx;
             for (index, attempt) in attempts_plan.into_iter().enumerate() {
@@ -1807,13 +1878,34 @@ impl Supervisor {
                         let attempt_dir = base_session_dir.join(format!("attempt-{index}"));
                         final_session_dir = attempt_dir.clone();
                         let spec = TaskSpec {
-                            session_dir: attempt_dir,
+                            session_dir: attempt_dir.clone(),
                             envelope_line: envelope_line.clone(),
                             gateway_key: gateway_key.clone(),
                             credential: Some(credential),
                             deadline: remaining,
                             model_override,
                         };
+                        final_attempt = index as u32;
+                        let monitor_cb_task = done_task.clone();
+                        let monitor_cb_request = done_request.clone();
+                        let monitor_cb_tx = tx.clone();
+                        let attempt_index = index as u32;
+                        let monitor_handle = crate::progress::spawn_progress_monitor(
+                            attempt_dir.clone(),
+                            done_task.clone(),
+                            attempt_index,
+                            candidate.model.clone(),
+                            candidate.provider.clone(),
+                            move |snapshot, captured_at| {
+                                let _ = monitor_cb_tx.send(WorkerEvent::Progress {
+                                    task_id: monitor_cb_task.clone(),
+                                    request_id: monitor_cb_request.clone(),
+                                    attempt: attempt_index,
+                                    snapshot,
+                                    captured_at,
+                                });
+                            },
+                        );
                         let (child_cancel_tx, child_cancel_rx) = oneshot::channel();
                         let on_started: Option<Box<dyn FnOnce() + Send>> = if !started_sent {
                             started_sent = true;
@@ -1841,6 +1933,8 @@ impl Supervisor {
                                 }
                             }
                         };
+                        monitor_handle.abort();
+                        let _ = monitor_handle.await;
                         let elapsed_ms = started_at.elapsed().as_millis() as u64;
                         let (exit_code, timed_out, cancelled, succeeded) = match &result {
                             Ok(capture) => (
@@ -1891,6 +1985,7 @@ impl Supervisor {
                 session_dir: final_session_dir.display().to_string(),
                 result: final_result,
                 attempts: attempts_meta,
+                attempt: final_attempt,
             });
         });
         Ok(vec![accepted])
@@ -1906,6 +2001,8 @@ impl Supervisor {
         now: i64,
     ) -> Result<Frame, String> {
         let _ = self.pool.release(slot_id, now);
+        self.progress_pending.remove(task_id);
+        self.progress_seq.remove(task_id);
         self.tasks
             .set_state(task_id, "finished", now, Some(detail.to_owned()))?;
         self.fences.fence(request_id, now)?;
@@ -1921,6 +2018,7 @@ impl Supervisor {
             session_digest: session_digest(&artifacts),
             elapsed_ms: 0,
             artifacts,
+            progress: None,
         };
         let frame = Frame::new(
             FrameKind::TaskFinished,
@@ -2064,6 +2162,53 @@ impl Supervisor {
                 }
                 Vec::new()
             }
+            WorkerEvent::Progress {
+                task_id,
+                request_id,
+                attempt,
+                snapshot,
+                captured_at,
+            } => {
+                let active = self
+                    .tasks
+                    .get(&task_id)
+                    .is_some_and(|record| matches!(record.state.as_str(), "accepted" | "running"));
+                if !active {
+                    return Vec::new();
+                }
+                let snapshot = {
+                    let mut secret_values: Vec<SecretString> = self.creds.all_values();
+                    if let Ok(key) = read_api_key(&self.paths) {
+                        secret_values.push(key);
+                    }
+                    let secret_refs: Vec<&SecretString> = secret_values.iter().collect();
+                    let redact =
+                        |text: String| self.creds.redact(&text, secret_refs.last().copied());
+                    redact_json(&redact, snapshot)
+                };
+                let snapshot = crate::progress::enforce_snapshot_limit(
+                    snapshot,
+                    crate::progress::LIVE_SNAPSHOT_MAX_BYTES,
+                );
+                let seq = {
+                    let entry = self.progress_seq.entry(task_id.clone()).or_insert(0);
+                    *entry += 1;
+                    *entry
+                };
+                let turn = snapshot.get("turn").cloned();
+                self.progress_pending.insert(
+                    task_id,
+                    PendingProgress {
+                        request_id,
+                        attempt,
+                        snapshot,
+                        ts: captured_at,
+                        seq,
+                        turn,
+                    },
+                );
+                Vec::new()
+            }
             WorkerEvent::TaskDone {
                 task_id,
                 request_id,
@@ -2071,10 +2216,12 @@ impl Supervisor {
                 session_dir,
                 result,
                 attempts,
+                attempt: final_attempt,
             } => {
                 let _ = self.cancels.remove(&task_id);
                 let _ = self.pool.release(&slot_id, now);
                 let cancelled = self.cancel_requested.remove(&task_id);
+                self.progress_pending.remove(&task_id);
                 if let Some(mut record) = self.tasks.get(&task_id).cloned() {
                     record.session_dir = Some(session_dir.clone());
                     let _ = self.tasks.put(record);
@@ -2082,6 +2229,7 @@ impl Supervisor {
                 let dir = Path::new(&session_dir);
                 let artifacts = collect_artifacts(dir).unwrap_or_default();
                 if cancelled {
+                    self.progress_seq.remove(&task_id);
                     let _ = self.tasks.set_state(&task_id, "cancelled", now, None);
                     let _ = self.fences.fence(&request_id, now);
                     return vec![
@@ -2101,40 +2249,69 @@ impl Supervisor {
                 }
                 let secret_refs: Vec<&SecretString> = secret_values.iter().collect();
                 let leaked = contains_credential(dir, &artifacts, &secret_refs).unwrap_or(true);
-                let (terminal_line, exit_code, result_head, meta, elapsed_ms) = match result {
-                    Ok(capture) => (
-                        if capture.timed_out {
-                            None
-                        } else {
-                            capture.terminal_line
-                        },
-                        if capture.timed_out {
-                            -1
-                        } else {
-                            capture.exit_code
-                        },
-                        capture.result_head,
-                        capture.meta,
-                        capture.elapsed_ms,
-                    ),
-                    Err(error) => {
-                        eprintln!("task {task_id} failed to run: {error}");
-                        (None, -1, String::new(), None, 0)
-                    }
-                };
+                let (terminal_line, exit_code, result_head, meta, elapsed_ms, timed_out) =
+                    match result {
+                        Ok(capture) => (
+                            if capture.timed_out {
+                                None
+                            } else {
+                                capture.terminal_line
+                            },
+                            if capture.timed_out {
+                                -1
+                            } else {
+                                capture.exit_code
+                            },
+                            capture.result_head,
+                            capture.meta,
+                            capture.elapsed_ms,
+                            capture.timed_out,
+                        ),
+                        Err(error) => {
+                            eprintln!("task {task_id} failed to run: {error}");
+                            (None, -1, String::new(), None, 0, false)
+                        }
+                    };
                 let redact = |text: String| self.creds.redact(&text, secret_refs.last().copied());
                 let terminal_line = terminal_line.map(&redact);
                 let result_head = redact(result_head);
                 let meta =
                     attach_model_attempts(meta, &attempts).map(|value| redact_json(&redact, value));
-                let meta = match crate::progress::spawn_progress_viewer(dir) {
-                    Some(viewer) => {
-                        let url = viewer.url.clone();
-                        self.progress_viewers.push(viewer);
-                        Some(insert_progress_url(meta, url))
-                    }
-                    None => meta,
+                let final_status = if timed_out {
+                    "timed_out"
+                } else if exit_code == 0 {
+                    "done"
+                } else {
+                    "error"
                 };
+                let final_seq = {
+                    let entry = self.progress_seq.entry(task_id.clone()).or_insert(0);
+                    *entry += 1;
+                    *entry
+                };
+                let final_progress = {
+                    let last_attempt = attempts.last();
+                    let model = last_attempt.map(|item| item.model.as_str()).unwrap_or("");
+                    let provider = last_attempt.map(|item| item.provider.as_str()).unwrap_or("");
+                    let snapshot = crate::progress::build_final_snapshot(
+                        dir,
+                        &task_id,
+                        final_attempt,
+                        model,
+                        provider,
+                        final_status,
+                        now,
+                    );
+                    let mut snapshot = redact_json(&redact, snapshot);
+                    if let Some(obj) = snapshot.as_object_mut() {
+                        obj.insert("seq".to_owned(), serde_json::json!(final_seq));
+                    }
+                    crate::progress::enforce_snapshot_limit(
+                        snapshot,
+                        crate::progress::FINAL_SNAPSHOT_MAX_BYTES,
+                    )
+                };
+                self.progress_seq.remove(&task_id);
                 let body = TaskFinished {
                     task_id: task_id.clone(),
                     request_id: request_id.clone(),
@@ -2146,6 +2323,7 @@ impl Supervisor {
                     session_digest: session_digest(&artifacts),
                     elapsed_ms,
                     artifacts: if leaked { Vec::new() } else { artifacts },
+                    progress: Some(final_progress),
                 };
                 let frame = Frame::new(
                     FrameKind::TaskFinished,
@@ -3210,5 +3388,153 @@ mod tests {
         assert_eq!(frame.body["cpu_percent"], 100);
         assert_eq!(frame.body["memory_percent"], 100);
         assert_eq!(frame.body["memory_used_bytes"], 1000);
+    }
+
+    fn single_model_candidate() -> Value {
+        json!([{
+            "model_id": 13, "provider_id": 2, "api_base": "https://a.example/v1",
+            "model": "m1", "provider": "openai-responses", "api_key_env": "ENV_A"
+        }])
+    }
+
+    #[tokio::test]
+    async fn progress_events_are_batched_redacted_and_cleaned_on_cancel() {
+        let (executor, _calls) = ScriptExecutor::new(vec![ScriptOutcome::Hang]);
+        let (_dir, mut sup, sched_seed, task_seed) = fixture_with_executor(Some(executor)).await;
+        let now = now_ms();
+        sup.creds
+            .install("ENV_A", SecretString::new("secret-progress-value"), now + 100_000);
+        let envelope = r#"{"v":1,"id":"t_prog","kind":"task"}"#;
+        let frame = assign_frame_with_models(
+            &task_seed,
+            "t_prog",
+            "req-prog",
+            "conn-1",
+            envelope,
+            &single_model_candidate(),
+        );
+        let out = sup.handle_frame(frame, now).await.unwrap();
+        assert_eq!(out[0].frame_kind(), Some(FrameKind::TaskAccepted));
+        let started = tokio::time::timeout(Duration::from_secs(5), sup.worker_rx.recv())
+            .await
+            .expect("task started timeout")
+            .expect("worker closed");
+        let started_frames = sup.handle_worker(started).await;
+        assert!(
+            started_frames
+                .iter()
+                .any(|frame| frame.frame_kind() == Some(FrameKind::TaskStarted))
+        );
+
+        let first = sup
+            .handle_worker(WorkerEvent::Progress {
+                task_id: "t_prog".into(),
+                request_id: "req-prog".into(),
+                attempt: 0,
+                snapshot: json!({
+                    "v": 1, "kind": "snapshot", "status": "running", "task_id": "t_prog",
+                    "events": [{"kind": "tool_result", "output": "leaked secret-progress-value"}],
+                    "harness_log": ["secret-progress-value in log"]
+                }),
+                captured_at: 1_000,
+            })
+            .await;
+        assert!(first.is_empty());
+        assert_eq!(sup.progress_seq.get("t_prog"), Some(&1));
+        let frames = sup.take_progress_frames(now + 5_000);
+        assert_eq!(frames.len(), 1);
+        let frame = &frames[0];
+        assert_eq!(frame.frame_kind(), Some(FrameKind::TaskProgress));
+        assert_eq!(frame.body["items"][0]["task_id"], "t_prog");
+        assert_eq!(frame.body["items"][0]["request_id"], "req-prog");
+        assert_eq!(frame.body["items"][0]["seq"], 1);
+        assert_eq!(frame.body["items"][0]["kind"], "snapshot");
+        let text = frame.body.to_string();
+        assert!(text.contains("<redacted>"));
+        assert!(!text.contains("secret-progress-value"));
+        assert!(!text.contains("progress_url"));
+
+        // A second update replaces the pending snapshot and increments seq.
+        sup.handle_worker(WorkerEvent::Progress {
+            task_id: "t_prog".into(),
+            request_id: "req-prog".into(),
+            attempt: 0,
+            snapshot: json!({"v": 1, "kind": "snapshot", "status": "running", "task_id": "t_prog", "turn": 4}),
+            captured_at: 2_000,
+        })
+        .await;
+        let frames = sup.take_progress_frames(now + 10_000);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].body["items"][0]["seq"], 2);
+        assert_eq!(frames[0].body["items"][0]["turn"], 4);
+        assert_eq!(frames[0].body["items"].as_array().unwrap().len(), 1);
+        assert!(sup.progress_pending.is_empty());
+
+        let cancel = signed_control(
+            &sched_seed,
+            "task.cancel",
+            json!({"task_id": "t_prog", "request_id": "req-prog", "reason": "test"}),
+        );
+        sup.handle_frame(cancel, now_ms()).await.unwrap();
+        let frames = drain_terminal_frames(&mut sup).await;
+        assert!(
+            frames
+                .iter()
+                .any(|frame| frame.frame_kind() == Some(FrameKind::TaskCancelled))
+        );
+        assert!(sup.progress_pending.is_empty());
+        assert!(!sup.progress_seq.contains_key("t_prog"));
+    }
+
+    #[tokio::test]
+    async fn task_finished_carries_final_progress_without_progress_url() {
+        let (executor, _calls) = ScriptExecutor::new(vec![ScriptOutcome::Exit(0)]);
+        let (_dir, mut sup, _sched, task_seed) = fixture_with_executor(Some(executor)).await;
+        let now = now_ms();
+        sup.creds
+            .install("ENV_A", SecretString::new("secret-final-value"), now + 100_000);
+        let envelope = r#"{"v":1,"id":"t_final","kind":"task"}"#;
+        let frame = assign_frame_with_models(
+            &task_seed,
+            "t_final",
+            "req-final",
+            "conn-1",
+            envelope,
+            &single_model_candidate(),
+        );
+        let out = sup.handle_frame(frame, now).await.unwrap();
+        assert_eq!(out[0].frame_kind(), Some(FrameKind::TaskAccepted));
+        let frames = drain_terminal_frames(&mut sup).await;
+        let finished = frames
+            .iter()
+            .find(|frame| frame.frame_kind() == Some(FrameKind::TaskFinished))
+            .expect("task.finished");
+        assert_eq!(finished.body["progress"]["kind"], "final");
+        assert_eq!(finished.body["progress"]["status"], "done");
+        assert_eq!(finished.body["progress"]["task_id"], "t_final");
+        assert_eq!(finished.body["progress"]["attempt"], 0);
+        let text = finished.body.to_string();
+        assert!(!text.contains("progress_url"));
+        assert!(!text.contains("secret-final-value"));
+        assert!(!sup.progress_pending.contains_key("t_final"));
+        assert!(!sup.progress_seq.contains_key("t_final"));
+    }
+
+    #[tokio::test]
+    async fn progress_is_ignored_after_terminal_state_and_for_unknown_task() {
+        let (_dir, mut sup, _sched, _task_seed) = fixture().await;
+        let frames = sup
+            .handle_worker(WorkerEvent::Progress {
+                task_id: "t_missing".into(),
+                request_id: "req".into(),
+                attempt: 0,
+                snapshot: json!({"v": 1}),
+                captured_at: 1,
+            })
+            .await;
+        assert!(frames.is_empty());
+        assert!(sup.progress_pending.is_empty());
+        assert!(!sup.progress_seq.contains_key("t_missing"));
+        assert!(sup.take_progress_frames(now_ms() + 10_000).is_empty());
     }
 }

@@ -7,8 +7,8 @@
 
 > **同步基线**：本文以当前仓库代码（`crates/protocol`、`crates/node`、`crates/cli`）为准，描述的是**当前已实现的可互操作契约**，不是未来设计稿。
 > - 所有消息体结构都由 Rust 结构体反序列化，默认启用 `deny_unknown_fields`；字段名、类型、可空性以 §2.5 / §3.5 消息表为准。
-> - `FrameKind` 中已注册但当前节点不处理/不发送的消息类型（`model.profile`、`download.renew`、`download.renew_ack`、`backend.chunk`、`backend.chunk_ack`、`task.progress`）集中列在 §6，调度器不得把它们当作已实现能力依赖。
-> - 旧草案中提到的 `state_seq`、自动回滚、`revision_high_water` 字段名、`download.renew`、chunked 兜底、进度节流等均未在代码中落地，已按实际实现更正或移入 §6。
+> - `FrameKind` 中已注册但当前节点不处理/不发送的消息类型（`model.profile`、`download.renew`、`download.renew_ack`、`backend.chunk`、`backend.chunk_ack`）集中列在 §6，调度器不得把它们当作已实现能力依赖。
+> - 旧草案中提到的 `state_seq`、自动回滚、`revision_high_water` 字段名、`download.renew`、chunked 兜底等均未在代码中落地，已按实际实现更正或移入 §6。`task.progress` 已实现为节点级 2 s 批量快照流（best-effort、不进 outbox、无 ack），见 §3.5.1。
 > - 负载与扩容：通讯器在 `hello.caps` 声明 `"load"`、`"scale"`，每 5 s 上报宿主机整体负载 `load.update`；调度器通过带控制签名的 `scale.command` 下发绝对目标 `target_slots` 与本地自动扩容上限 `max_slots`，通讯器回 `scale.ack` 并立即补发 `capacity.update`（见 §3.4 / §3.6）。
 
 内层仍沿用既有的 FHSP v1 单次任务信封：console 不解析/不修改其内容，只做 `envelope.id == task_id` 绑定校验后**逐字节原样**写入 rungvx 的 stdin（附加一个换行），由容器内 `freehand-mbt` 的 `Gate.accept` 处理。
@@ -464,7 +464,8 @@ rungvx run -image <revision>/artifacts/images/<image-name>
 | S→C | `task.assign` | `{task_id, request_id, backend_id, revision, conn_id, envelope, gateway_key, deadline_ms, sig, ts, models?}` | 见 §3.1 校验顺序；外层签名 + 模型候选扩展见 §1.3 |
 | C→S | `task.accepted` | `{task_id, request_id, sandbox}` | `sandbox` 为逻辑 `slot-N`；校验通过并占用槽后发送（或幂等重投返回已有槽） |
 | C→S | `task.started` | `{task_id, request_id, ts}` | 首次实际子进程 spawn 并写入 stdin 后发送 |
-| C→S | `task.finished` | `{task_id, request_id, envelope_id, terminal_line, exit_code, result_head, meta, session_digest, elapsed_ms, artifacts}` | 终态帧；写 outbox 并发送；字段见 §3.2 |
+| C→S | `task.progress` | `{items:[{task_id, request_id, seq, attempt, kind:"snapshot", ts, turn?, snapshot}]}` | 运行中进度批量快照；每节点约每 2 s 最多一帧（items ≤64、目标 ≤512 KiB）；best-effort、不进 outbox、无 ack、无应答；见 §3.5.1 |
+| C→S | `task.finished` | `{task_id, request_id, envelope_id, terminal_line, exit_code, result_head, meta, session_digest, elapsed_ms, artifacts, progress?}` | 终态帧；写 outbox 并发送；`progress` 为可选终态进度快照（≤128 KiB，带 `seq`）；字段见 §3.2 |
 | C→S | `task.cancelled` | `{task_id, request_id, partial_artifacts:[{role,path,digest,size}]}` | 取消分支完成时发送；不进 outbox |
 | S→C | `task.ack` / `task.reject` | `{task_id, request_id, reason?}` | 两者都按 `TaskAck` 解析；用于删除 outbox 中匹配的未确认 `task.finished`；无应答 |
 | S→C | `task.cancel` | `{task_id, request_id, reason, sig}` | 必须控制签名；触发活动任务取消，无立即应答 |
@@ -474,6 +475,13 @@ rungvx run -image <revision>/artifacts/images/<image-name>
 | C→S | `load.update` | `{node_id, cpu_percent, memory_percent, memory_used_bytes, memory_total_bytes, ts}` | 每 5 s 上报宿主机整体负载；不签名、不写 outbox、无应答；无有效采样时不发送 |
 | S→C | `scale.command` | `{command_id, backend_id, revision, target_slots, max_slots, reason, sig}` | 必须控制签名；仅作用于当前 active revision；成功回 `scale.ack applied` + `capacity.update`，校验失败回 rejected ack |
 | C→S | `scale.ack` | `{command_id, backend_id, revision, status:"applied"\|"rejected", target_slots, max_slots, reason?}` | `applied` 省略 reason；`rejected` 带原因；不签名、不入 outbox |
+
+### 3.5.1 任务进度流（`task.progress` / `task.finished.progress`）
+
+- 通讯器在任务运行中每 2 s 轮询宿主机可见的 session 目录（`.state/meta.json`、`log/journal.jsonl`、`log/harness.log`、`transcript.json`），生成有界、自包含的快照：`{v:1, kind:"snapshot", task_id, attempt, status, model, provider, updated_at, turn, counters:{model_calls, tool_calls, bash_calls, input_tokens, cached_tokens, output_tokens, cost_usd, cost_known, elapsed_s, finish_summary}, result:"", events[:10], activity[:10], harness_log[:10]}`。运行快照 ≤32 KiB；发送前经通讯器凭据精确脱敏，不包含 session 绝对路径或白名单外 meta 字段。
+- `task.progress` 为节点级批次帧：`{items:[{task_id, request_id, seq, attempt, kind:"snapshot", ts, turn?, snapshot}]}`，每任务 `seq` 单调递增（跨 attempt 共享）；单批 ≤64 项、目标 ≤512 KiB、硬上限仍为帧 1 MiB。调度器逐项校验归属（task 属于该连接节点、`request_id` 匹配、任务状态 `assigned/running`）与大小后，按 `seq` 更大才 UPSERT 到 `scheduler_task_progress`（每任务最新一行）；非法项仅记日志/忽略，不断连；无应答帧。
+- 进度帧为 best-effort：不进 outbox、不重发；断线/丢帧后由下一帧自包含快照或终态快照恢复。任务终态时通讯器生成 `kind:"final"` 快照（同一结构，`result` 为截断后的 `log/result.md` ≤30000 字符，`events[:30]`/`activity[:20]`/`harness_log[:20]`，带 `seq`，≤128 KiB），放入 `task.finished.progress` 随 outbox 可靠重发。取消路径不生成终态快照；进度表保留最后一条运行快照。
+- 调度器处理 `task.finished` 时先把可选 `progress` 写入进度表，再从入库 `result` JSON 中剔除该字段（避免任务记录列表膨胀）。`worldTodo` 通过需登录鉴权的 `GET /api/v1/org/agent-users/{id}/task-records/{task_id}/progress` 返回 `{task_id, seq, progress}`；列表接口每行仅增加 `progress_seq`。
 
 ### 3.6 负载检测与扩容协议（`load.update` / `scale.command` / `scale.ack`）
 
@@ -584,11 +592,11 @@ trust_mismatch credential_leak plan_expired bad_remove_confirm
 
 ## 6. 当前实现边界与未实现项（与旧草案差异）
 
-以下内容在旧版协议草案或 `FrameKind` 中存在，但**当前代码没有实现**，调度器与运维文档不得按已实现能力使用：
+以下内容在旧版协议草案或 `FrameKind` 中存在，但**当前代码没有实现或仅有限实现**，调度器与运维文档不得将其边界外能力当作已实现依赖：
 
 1. **分块兜底下载**：`backend.chunk` / `backend.chunk_ack` 仅注册类型；inbound 落到 `_` 直接忽略，console 从不发送。`hello.caps` fixed 包含 `"chunked"` 但实际只支持 `inline` 与 `https` 下载；清单 schema 接受 `transport:"chunked"` 但 `download.grant` 只接受 `transport=="https"`。`MAX_INLINE_ARTIFACT_BYTES=64KiB` 常量未使用，无独立 inline 大小上限（仅受帧 1 MiB 限制）。
 2. **`download.renew` / `download.renew_ack`**：`FrameKind` 与消息结构存在，但 console 既不发送也不处理（收到后 `_` 忽略）。调度器应通过重新下发 `download.grant` 触发续传；`backend.status` 不携带下载 offset（`downloads` 恒为空），`.part` 大小是唯一续传位点。
-3. **进度流**：`task.progress` 仅注册类型；console 从不采集/发送 journal/stderr 进度，收到 `task.progress` 也忽略。当前没有任何 `state_seq` 字段，`task.accepted` / `task.started` / `task.finished` / `task.cancelled` 均不带序号。
+3. **进度流边界**：`task.progress` 已实现为节点级 2 s 批量快照（§3.5.1）；它仍是 best-effort（无 ack、不进 outbox、无字段级 delta），调度器不向终端推送，终端由 worldTodo 轮询进度 API。`task.accepted` / `task.started` / `task.finished` / `task.cancelled` 仍不带 `state_seq`。
 4. **通用错误帧**：没有 `protocol.error`/通用 NAK；帧解析错误走连接断开；控制帧验签失败、已识别消息 body 解析失败、`download.grant` 校验失败、未知 revision 的 `backend.retire`、重复 `mid`+不同 body 等会使当前 `run` 以错误终止（而非返回拒绝帧）；生产调度器必须保证消息格式/签名合法。
 5. **自动回滚与健康复检**：没有「连续两次健康失败自动回滚」；`mark_health_failed` 未被调用；激活失败只回 rejected ack + backend.reject，active 不变。`allow_rollback` 固定 false，任何低于 high_water 且非当前 active 的 revision 都会被 `revision_downgrade` 拒绝；无保留 7 天/自动清理旧 revision 逻辑。
 6. **强制退役的强制停止**：`backend.retire` 的 `reason/security` 被忽略，只置记录 `retired`；不停止在跑任务、不移除槽位、不做不同 `security` 分支。运行中任务允许自然结束；新任务由 `revision_retired` 拒绝。
@@ -633,11 +641,11 @@ trust_mismatch credential_leak plan_expired bad_remove_confirm
 
 ## 8. 开放项（尚未在代码中定义）
 
-- `download.renew`、`backend.chunk`、`task.progress`、`model.profile` 等已注册但未实现的消息，其线上字段/确认语义是否保留或移除。
+- `download.renew`、`backend.chunk`、`model.profile` 等已注册但未实现的消息，其线上字段/确认语义是否保留或移除。
 - 协议层通用错误帧/NAK、畸形消息的稳定拒绝路径（当前部分错误会终止节点）。
 - 公钥合法轮换/运维再固定流程；连接 apikey 批量吊销/轮换。
 - 后端移除执行中的失败重试与最终状态收敛、对在途下载的显式中止。
 - 取消路径的凭据扫描/脱敏与 `task.cancelled` 的可靠重发。
 - `upload.grant` 与 `task.ack` 的时序约束是否需要协议化（当前要求先发送上传票据再确认 `task.finished`）。
-- 多 revision/多 backend 的 high-water、回滚、自动清理策略；以及是否引入 `state_seq`/进度聚合等旧草案扩展。
+- 多 revision/多 backend 的 high-water、回滚、自动清理策略；以及是否引入 `state_seq`、进度字段级 delta/跨节点聚合等后续扩展（当前为节点级 2 s 自包含快照批量）。
 - 负载阈值（80/50/75）与自动扩容上限是否改为可配置；历史负载时序/图表；紧急缩容/强制终止任务策略（当前不杀运行中任务，仅管理员手动降低 target 并等待 busy 槽自然结束）。

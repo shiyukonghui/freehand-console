@@ -362,18 +362,24 @@ pub struct TaskStarted {
     pub ts: i64,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
-pub struct TaskProgress {
+pub struct TaskProgressBatch {
+    pub items: Vec<TaskProgressItem>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct TaskProgressItem {
     pub task_id: String,
     pub request_id: String,
     pub seq: u64,
+    pub attempt: u32,
+    pub kind: String,
     pub ts: i64,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn: Option<Value>,
-    #[serde(default)]
-    pub kind: Option<String>,
-    pub text: String,
+    pub snapshot: Value,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -398,6 +404,8 @@ pub struct TaskFinished {
     pub session_digest: String,
     pub elapsed_ms: u64,
     pub artifacts: Vec<ResultArtifact>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<Value>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -627,5 +635,57 @@ mod tests {
         .unwrap();
         assert_eq!(rejected.reason.as_deref(), Some("scale_limit_exceeded"));
         assert_eq!((MIN_SCALE_SLOTS, MAX_SCALE_SLOTS), (1, 64));
+    }
+
+    #[test]
+    fn task_progress_batch_and_finished_progress_round_trip() {
+        let batch = TaskProgressBatch {
+            items: vec![TaskProgressItem {
+                task_id: "t_1".into(),
+                request_id: "r_1".into(),
+                seq: 7,
+                attempt: 0,
+                kind: "snapshot".into(),
+                ts: 1_765_000_000_000,
+                turn: Some(serde_json::json!(2)),
+                snapshot: serde_json::json!({"v": 1, "kind": "snapshot", "status": "running"}),
+            }],
+        };
+        let value = serde_json::to_value(&batch).unwrap();
+        assert_eq!(value["items"][0]["seq"], 7);
+        assert_eq!(value["items"][0]["snapshot"]["status"], "running");
+        assert_eq!(
+            serde_json::from_value::<TaskProgressBatch>(value.clone()).unwrap(),
+            batch
+        );
+        let mut extra = value;
+        extra["extra"] = serde_json::json!(true);
+        assert!(serde_json::from_value::<TaskProgressBatch>(extra).is_err());
+
+        let mut finished = TaskFinished {
+            task_id: "t_1".into(),
+            request_id: "r_1".into(),
+            envelope_id: "t_1".into(),
+            terminal_line: None,
+            exit_code: 0,
+            result_head: "ok".into(),
+            meta: None,
+            session_digest: "d".into(),
+            elapsed_ms: 5,
+            artifacts: Vec::new(),
+            progress: Some(serde_json::json!({"v": 1, "kind": "final", "status": "done"})),
+        };
+        let value = serde_json::to_value(&finished).unwrap();
+        assert_eq!(value["progress"]["kind"], "final");
+        assert_eq!(
+            serde_json::from_value::<TaskFinished>(value).unwrap(),
+            finished
+        );
+
+        finished.progress = None;
+        let value = serde_json::to_value(&finished).unwrap();
+        assert!(value.get("progress").is_none());
+        let decoded: TaskFinished = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded, finished);
     }
 }
