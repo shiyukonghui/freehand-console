@@ -26,6 +26,15 @@ struct ExecutorsFile {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScaleTargetOutcome {
+    pub added: usize,
+    pub removed_ready: usize,
+    pub marked_draining: usize,
+    pub total: u64,
+    pub busy: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScalePolicy {
     pub max_slots: usize,
     pub high_water_percent: u64,
@@ -266,14 +275,17 @@ impl ExecutorPool {
         Ok(Some(slot_id))
     }
 
-    /// Shrink surplus idle slots down to the one baseline slot.
+    /// Shrink surplus idle slots down to the scheduler floor (at least one
+    /// baseline slot). `min_live` is the local target_slots floor.
     pub fn shrink_idle(
         &mut self,
         backend_id: &str,
         revision: u64,
         now_ms: i64,
         idle_ms: i64,
+        min_live: usize,
     ) -> Result<Vec<String>, String> {
+        let floor = min_live.max(1);
         let mut ready: Vec<(String, i64)> = self
             .slots
             .iter()
@@ -282,13 +294,13 @@ impl ExecutorPool {
             })
             .map(|slot| (slot.slot_id.clone(), slot.last_used_ms))
             .collect();
-        if self.live_count(backend_id, revision) <= 1 {
+        if self.live_count(backend_id, revision) <= floor {
             return Ok(Vec::new());
         }
         ready.sort_by_key(|(_, last)| *last);
         let mut removed = Vec::new();
         for (id, last) in ready {
-            if self.live_count(backend_id, revision) <= 1 {
+            if self.live_count(backend_id, revision) <= floor {
                 break;
             }
             if now_ms.saturating_sub(last) < idle_ms {
@@ -301,6 +313,103 @@ impl ExecutorPool {
             self.save()?;
         }
         Ok(removed)
+    }
+
+    /// Apply an absolute scheduler target: add ready slots when below the
+    /// target; when above, remove the oldest ready slots first and mark any
+    /// remaining surplus busy slots draining (they finish their task and are
+    /// removed on release). Running tasks are never killed.
+    pub fn set_target_slots(
+        &mut self,
+        backend_id: &str,
+        revision: u64,
+        target: usize,
+        now_ms: i64,
+    ) -> Result<ScaleTargetOutcome, String> {
+        let target = target.max(1);
+        let original = self.slots.clone();
+        let original_next = self.next_id;
+        let mut added = 0usize;
+        let mut removed_ready = 0usize;
+        let mut marked_draining = 0usize;
+        // Live slots exclude draining ones: capacity.update and target
+        // planning both count only ready + busy.
+        let live = self
+            .slots
+            .iter()
+            .filter(|slot| {
+                slot.backend_id == backend_id
+                    && slot.revision == revision
+                    && (slot.state == "ready" || slot.state == "busy")
+            })
+            .count();
+        if live < target {
+            for _ in 0..(target - live) {
+                let slot_id = format!("slot-{}", self.next_id);
+                self.next_id += 1;
+                self.slots.push(SlotRecord {
+                    slot_id,
+                    backend_id: backend_id.to_owned(),
+                    revision,
+                    state: "ready".to_owned(),
+                    task_id: None,
+                    last_used_ms: now_ms,
+                });
+                added += 1;
+            }
+        } else if live > target {
+            let surplus = live - target;
+            let mut ready: Vec<(i64, String)> = self
+                .slots
+                .iter()
+                .filter(|slot| {
+                    slot.backend_id == backend_id
+                        && slot.revision == revision
+                        && slot.state == "ready"
+                })
+                .map(|slot| (slot.last_used_ms, slot.slot_id.clone()))
+                .collect();
+            ready.sort();
+            for (_, id) in ready.into_iter().take(surplus) {
+                self.slots.retain(|slot| slot.slot_id != id);
+                removed_ready += 1;
+            }
+            let remaining = surplus.saturating_sub(removed_ready);
+            if remaining > 0 {
+                let mut busy: Vec<(i64, String)> = self
+                    .slots
+                    .iter()
+                    .filter(|slot| {
+                        slot.backend_id == backend_id
+                            && slot.revision == revision
+                            && slot.state == "busy"
+                    })
+                    .map(|slot| (slot.last_used_ms, slot.slot_id.clone()))
+                    .collect();
+                busy.sort();
+                for (_, id) in busy.into_iter().take(remaining) {
+                    if let Some(slot) = self.slots.iter_mut().find(|slot| slot.slot_id == id) {
+                        slot.state = "draining".to_owned();
+                        marked_draining += 1;
+                    }
+                }
+            }
+        }
+        if added > 0 || removed_ready > 0 || marked_draining > 0 {
+            if let Err(error) = self.save() {
+                self.slots = original;
+                self.next_id = original_next;
+                return Err(error);
+            }
+        }
+        let cap = self.capacity(backend_id, revision);
+        Ok(ScaleTargetOutcome {
+            added,
+            removed_ready,
+            marked_draining,
+            total: cap.as_ref().map(|slot| slot.total).unwrap_or(0),
+            busy: cap.as_ref().map(|slot| slot.busy).unwrap_or(0),
+        })
     }
 
     pub fn capacity(&self, backend_id: &str, revision: u64) -> Option<CapacitySlot> {
@@ -440,7 +549,7 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        let removed = pool.shrink_idle("gvx", 1, 100, 5).unwrap();
+        let removed = pool.shrink_idle("gvx", 1, 100, 5, 1).unwrap();
         assert_eq!(removed.len(), 1);
         assert_eq!(pool.capacity("gvx", 1).unwrap().total, 1);
     }
@@ -462,5 +571,107 @@ mod tests {
         let mut pool2 = ExecutorPool::open(&paths).unwrap();
         pool2.ensure_baseline("gvx", 3, 4).unwrap();
         assert!(!pool2.high_water_reached("gvx", 3, &policy));
+    }
+
+    #[test]
+    fn set_target_slots_adds_removes_ready_and_drains_busy_without_killing_tasks() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::new(dir.path());
+        paths.ensure_layout().unwrap();
+        let mut pool = ExecutorPool::open(&paths).unwrap();
+        pool.ensure_baseline("gvx", 1, 0).unwrap();
+        let outcome = pool.set_target_slots("gvx", 1, 3, 10).unwrap();
+        assert_eq!(
+            (
+                outcome.added,
+                outcome.removed_ready,
+                outcome.marked_draining
+            ),
+            (2, 0, 0)
+        );
+        assert_eq!(pool.capacity("gvx", 1).unwrap().total, 3);
+        // Shrink floor keeps all three ready slots.
+        assert!(
+            pool.shrink_idle("gvx", 1, 100_000, 1, 3)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(pool.capacity("gvx", 1).unwrap().total, 3);
+
+        // Lower target below live while two slots are busy.
+        assert_eq!(
+            pool.reserve("gvx", 1, "t1", 20).unwrap().as_deref(),
+            Some("slot-1")
+        );
+        assert_eq!(
+            pool.reserve("gvx", 1, "t2", 21).unwrap().as_deref(),
+            Some("slot-2")
+        );
+        let outcome = pool.set_target_slots("gvx", 1, 1, 30).unwrap();
+        assert_eq!(outcome.removed_ready, 1);
+        assert_eq!(outcome.marked_draining, 1);
+        assert_eq!((outcome.total, outcome.busy), (1, 1));
+        assert_eq!(
+            pool.slots()
+                .iter()
+                .filter(|s| s.state == "draining")
+                .count(),
+            1
+        );
+        let draining = pool
+            .slots()
+            .iter()
+            .find(|s| s.state == "draining")
+            .unwrap()
+            .slot_id
+            .clone();
+        assert!(pool.release(&draining, 40).unwrap());
+        assert_eq!(pool.capacity("gvx", 1).unwrap().total, 1);
+        assert_eq!(pool.slots().len(), 1);
+        assert_eq!(pool.slots()[0].state, "busy");
+    }
+
+    #[test]
+    fn set_target_slots_excludes_draining_from_live_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::new(dir.path());
+        paths.ensure_layout().unwrap();
+        let mut pool = ExecutorPool::open(&paths).unwrap();
+        pool.ensure_baseline("gvx", 1, 0).unwrap();
+        pool.set_target_slots("gvx", 1, 2, 1).unwrap();
+        assert_eq!(
+            pool.reserve("gvx", 1, "t1", 2).unwrap().as_deref(),
+            Some("slot-1")
+        );
+        assert_eq!(
+            pool.reserve("gvx", 1, "t2", 3).unwrap().as_deref(),
+            Some("slot-2")
+        );
+        let outcome = pool.set_target_slots("gvx", 1, 1, 4).unwrap();
+        assert_eq!(outcome.marked_draining, 1);
+        assert_eq!(pool.capacity("gvx", 1).unwrap().total, 1);
+        // A draining slot is not counted as live when raising the target again.
+        let outcome = pool.set_target_slots("gvx", 1, 3, 5).unwrap();
+        assert_eq!(outcome.added, 2);
+        assert_eq!(outcome.total, 3);
+        assert_eq!(pool.capacity("gvx", 1).unwrap().total, 3);
+    }
+
+    #[test]
+    fn shrink_idle_respects_scheduler_floor() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::new(dir.path());
+        paths.ensure_layout().unwrap();
+        let mut pool = ExecutorPool::open(&paths).unwrap();
+        pool.ensure_baseline("gvx", 1, 0).unwrap();
+        pool.set_target_slots("gvx", 1, 4, 1).unwrap();
+        let removed = pool.shrink_idle("gvx", 1, 100_000, 1, 2).unwrap();
+        assert_eq!(removed.len(), 2);
+        assert_eq!(pool.capacity("gvx", 1).unwrap().total, 2);
+        assert!(
+            pool.shrink_idle("gvx", 1, 200_000, 1, 2)
+                .unwrap()
+                .is_empty()
+        );
     }
 }

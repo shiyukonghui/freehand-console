@@ -50,6 +50,9 @@ pub enum FrameKind {
     CapacityUpdate,
     UploadGrant,
     ArtifactUploaded,
+    LoadUpdate,
+    ScaleCommand,
+    ScaleAck,
 }
 
 impl FrameKind {
@@ -93,6 +96,9 @@ impl FrameKind {
         Self::CapacityUpdate,
         Self::UploadGrant,
         Self::ArtifactUploaded,
+        Self::LoadUpdate,
+        Self::ScaleCommand,
+        Self::ScaleAck,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -136,6 +142,9 @@ impl FrameKind {
             Self::CapacityUpdate => "capacity.update",
             Self::UploadGrant => "upload.grant",
             Self::ArtifactUploaded => "artifact.uploaded",
+            Self::LoadUpdate => "load.update",
+            Self::ScaleCommand => "scale.command",
+            Self::ScaleAck => "scale.ack",
         }
     }
 

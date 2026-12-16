@@ -170,12 +170,13 @@ pub const STATUS: &str = r#"查看节点运行状态摘要
   fh-console status [--json]
 
 参数:
-  --json  输出完整的 status.json 快照（节点 ID、连接、租约、active 后端、计数等）
+  --json  输出完整的 status.json 快照（节点 ID、连接、租约、active 后端、宿主机负载、计数等）
 
 说明:
   - 只读取运行目录中的 status.json，不连接调度器、不修改节点。
   - 普通输出包含节点 ID/进程号、连接状态、active 后端 revision、租约到期时间、
-    执行槽/任务/计划/待确认 outbox 数量以及最近错误。
+    执行槽/任务/计划/待确认 outbox 数量、宿主机负载（CPU/内存使用率，未采样时显示
+    unavailable）以及最近错误。
   - 快照缺失或心跳超过 10 秒视为节点未运行或快照过期，返回退出码 3。
 
 示例:

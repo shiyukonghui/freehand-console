@@ -4,6 +4,7 @@ pub mod backend;
 pub mod bootstrap;
 pub mod credentials;
 pub mod driver;
+pub mod load;
 pub mod outbox;
 pub mod pool;
 pub mod remove;

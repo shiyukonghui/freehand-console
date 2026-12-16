@@ -270,7 +270,7 @@ fh-console run
 启动后行为：
 
 - 不会询问配置或指纹；缺少配置、未固定公钥时直接带原因退出。
-- 与调度器建立 TLS/WSS 长连接，发送握手、`trust.pin`、`backend.status` 和 `capacity.update`。
+- 与调度器建立 TLS/WSS 长连接，发送握手（`caps` 含 `load`、`scale`）、`trust.pin`、`backend.status` 和 `capacity.update`；运行期每 1 s 采样宿主机负载、每 5 s 发送 `load.update`，并接收验签后的 `scale.command` 调整目标槽位与上限后回 `scale.ack`。
 - 断线后自动重连，指数退避并带抖动；`unauthorized`、`trust_mismatch` 等需要人工处理的状态不会无限重试。
 - 重连退避期间仍会处理正在运行任务的完成事件，将未确认终态持久化到 `ledger/unacked/`，重连后按原 `mid`、原 `ts`、原 body 重发，并标记 `resent:true`，直到收到 `task.ack` 或 `task.reject`。
 - 维护运行目录下的 `status.json` 快照和心跳。
@@ -303,6 +303,7 @@ connection: connected (session sess_123)
 active backend: gvx-win-amd64 revision 37 [active]
 lease expires at: 1765000600000
 slots: 2, tasks: 1, plans: 0, pending outbox: 0
+load: cpu=35% memory=62% (used 1063 bytes / total 1718 bytes)
 ~~~
 
 字段说明：
@@ -312,6 +313,7 @@ slots: 2, tasks: 1, plans: 0, pending outbox: 0
 - `active backend`：当前 active 的 backend_id、revision 和租约状态；
 - `lease expires at`：最近一次租约到期的毫秒时间戳；
 - `slots/tasks/plans/pending outbox`：执行槽、任务记录、移除计划和待确认出站帧的数量；
+- `load`：最近一次宿主机整体负载（CPU/内存百分比与已用/总内存字节数）；尚无采样（首次基线未建立、平台不支持或尚未 tick）时显示 `load: unavailable`；
 - `last error`：最近一次错误（如果有）。
 
 `--json` 输出完整状态快照，主要字段：
@@ -325,6 +327,7 @@ slots: 2, tasks: 1, plans: 0, pending outbox: 0
 | `lease_expires_at` | 租约到期时间，可为 `null` |
 | `active` | 当前 active backend/revision、安装和退役状态、租约状态 |
 | `revisions`、`slots`、`tasks`、`plans` | 各列表快照 |
+| `load` | 宿主机整体负载快照 `{cpu_percent, memory_percent, memory_used_bytes, memory_total_bytes, sampled_at_ms}`，未采样为 `null` |
 | `pending_outbox` | 未确认出站帧数量 |
 | `last_error` | 最近错误信息，可为 `null` |
 
@@ -532,6 +535,8 @@ fh-console run
 - 内联 offer 使用本地 `{role,name,data}` Base64 对象列表，需要和调度器实现对齐。
 - 受管执行器是绑定 revision 的逻辑槽，通过一次性 `rungvx run` 执行任务；本仓库不提供常驻热容器或向已有沙箱注入任务的接口。
 - 公钥合法轮换流程尚未实现；固定公钥变化时会持续拒绝连接，直到按后续轮换协议处理。
+- 负载检测仅覆盖宿主机整体 CPU/内存（Windows/Linux；其它平台静默不上报、不发送 `load.update`），不采集单进程指标，也没有历史负载时序。
+- 调度器下发的 `target_slots`（空闲缩容保底）与 `max_slots`（本地自动扩容上限）只作用于当前 active revision 的内存状态，重启或激活新 revision 后恢复默认 1/6 并由调度器对账重新下发；高压时本地仅冻结自动扩容、不自动缩容，缩容只移除空闲槽或将超额 busy 槽标记 `draining` 等任务自然结束，不杀运行中任务。
 
 ## 开发与测试
 

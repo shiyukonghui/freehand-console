@@ -426,4 +426,35 @@ mod tests {
             remove_confirm("p", "n", "gvx", 3)
         );
     }
+
+    #[test]
+    fn scale_command_control_domain_matches_scheduler_contract() {
+        let unsigned = json!({
+            "command_id": "sc_0123456789abcdef01234567",
+            "backend_id": "gvx-win-amd64",
+            "revision": 37,
+            "target_slots": 3,
+            "max_slots": 6,
+            "reason": "auto:load_low"
+        });
+        let mid = "m_scale1";
+        let ts = 1765000000000i64;
+        let domain = control_signing_domain("scale.command", mid, ts, &unsigned).unwrap();
+        assert_eq!(
+            domain,
+            "scale.command|m_scale1|1765000000000|{\"backend_id\":\"gvx-win-amd64\",\"command_id\":\"sc_0123456789abcdef01234567\",\"max_slots\":6,\"reason\":\"auto:load_low\",\"revision\":37,\"target_slots\":3}"
+        );
+        let sig = sign_bytes(&seed(), domain.as_bytes()).unwrap();
+        assert_eq!(
+            sig,
+            "34ace64a2947efcc8b7fb898ac43057c6acceef0e24c515a0a17d489889635f4ad51aae9ebef0b9049821846628a14b12792e9c454c801a6cd99ccc4d87ef50d"
+        );
+        let key = signing_public_key_hex(&seed()).unwrap();
+        let mut body = unsigned;
+        body["sig"] = json!(sig);
+        verify_control_signature("scale.command", mid, ts, &body, &key).unwrap();
+        verify_control_signature("backend.activate", mid, ts, &body, &key).unwrap_err();
+        body["target_slots"] = json!(4);
+        assert!(verify_control_signature("scale.command", mid, ts, &body, &key).is_err());
+    }
 }

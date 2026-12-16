@@ -1,6 +1,7 @@
 use crate::backend::{BackendStore, artifact_paths};
 use crate::credentials::CredentialStore;
 use crate::driver::{RunCapture, TaskDriverConfig, TaskModelOverride, TaskSpec};
+use crate::load::{LoadReading, LoadSampler};
 use crate::outbox::{Outbox, ProcessedInbound, RequestFence, body_hash, resent};
 use crate::pool::{ExecutorPool, ScalePolicy};
 use crate::remove::{PLAN_TTL_MS, REMOVE_GRACE_MS, RemovePlan, RemoveStore};
@@ -32,6 +33,29 @@ fn now_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as i64
+}
+
+const LOAD_REPORT_INTERVAL_MS: i64 = 5_000;
+const SCALE_MEM_HIGH_PERCENT: u64 = 80;
+const SCALE_MEM_LOW_PERCENT: u64 = 50;
+const SCALE_CPU_LOW_PERCENT: u64 = 75;
+
+/// Hysteresis identical to the scheduler: freeze at >= 80%, stay frozen
+/// until memory drops below 50%.
+fn next_memory_frozen(old_frozen: bool, memory_percent: u64) -> bool {
+    if old_frozen {
+        memory_percent >= SCALE_MEM_LOW_PERCENT
+    } else {
+        memory_percent >= SCALE_MEM_HIGH_PERCENT
+    }
+}
+
+fn valid_scale_command_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
 
 fn safe_component(value: &str) -> String {
@@ -158,6 +182,11 @@ struct Supervisor {
     policy: ScalePolicy,
     scale_high_key: Option<(String, u64)>,
     scale_high_since_ms: Option<i64>,
+    load_sampler: LoadSampler,
+    last_load: Option<LoadReading>,
+    last_load_report_ms: i64,
+    scheduler_target_slots: Option<u64>,
+    local_memory_frozen: bool,
     http: reqwest::Client,
     last_lease_request_ms: i64,
     tls_root: Option<Vec<u8>>,
@@ -268,6 +297,11 @@ impl Supervisor {
             policy: ScalePolicy::default(),
             scale_high_key: None,
             scale_high_since_ms: None,
+            load_sampler: LoadSampler::new(),
+            last_load: None,
+            last_load_report_ms: now,
+            scheduler_target_slots: None,
+            local_memory_frozen: false,
             http,
             last_lease_request_ms: 0,
             tls_root,
@@ -309,6 +343,16 @@ impl Supervisor {
         self.snapshot.slots = self.pool.snapshot();
         self.snapshot.tasks = self.tasks.snapshot();
         self.snapshot.plans = self.removes.snapshot();
+        self.snapshot.load = self
+            .last_load
+            .as_ref()
+            .map(|load| crate::snapshot::LoadSnapshot {
+                cpu_percent: load.cpu_percent,
+                memory_percent: load.memory_percent,
+                memory_used_bytes: load.memory_used_bytes,
+                memory_total_bytes: load.memory_total_bytes,
+                sampled_at_ms: load.sampled_at_ms,
+            });
         self.snapshot.pending_outbox = self.outbox.len();
         if let Err(error) = crate::snapshot::write_snapshot(&self.paths, &self.snapshot) {
             eprintln!("status snapshot write failed: {error}");
@@ -539,10 +583,29 @@ impl Supervisor {
                 return None;
             }
         };
-        if !self
-            .pool
-            .high_water_reached(&active.backend_id, active.revision, &self.policy)
-        {
+        // Host load guard: memory first (80/50 hysteresis), CPU second
+        // (<= 75). With no sample at all keep the legacy local behavior.
+        let high_water =
+            self.pool
+                .high_water_reached(&active.backend_id, active.revision, &self.policy);
+        if let Some(load) = &self.last_load {
+            let memory_ok =
+                !self.local_memory_frozen && load.memory_percent < SCALE_MEM_LOW_PERCENT;
+            let cpu_ok = load.cpu_percent <= SCALE_CPU_LOW_PERCENT;
+            if !(memory_ok && cpu_ok) {
+                let key = (active.backend_id.clone(), active.revision);
+                if high_water && self.scale_high_key.as_ref() != Some(&key) {
+                    eprintln!(
+                        "executor scale up skipped: host load guard (memory={}%, cpu={}%, frozen={})",
+                        load.memory_percent, load.cpu_percent, self.local_memory_frozen
+                    );
+                    self.scale_high_key = Some(key);
+                }
+                self.scale_high_since_ms = None;
+                return None;
+            }
+        }
+        if !high_water {
             self.scale_high_key = None;
             self.scale_high_since_ms = None;
             return None;
@@ -585,19 +648,54 @@ impl Supervisor {
         }
     }
 
+    fn load_update_frame(&self, reading: &LoadReading, now: i64) -> Option<Frame> {
+        if now.saturating_sub(self.last_load_report_ms) < LOAD_REPORT_INTERVAL_MS {
+            return None;
+        }
+        let body = LoadUpdate {
+            node_id: self.node_id.clone(),
+            cpu_percent: reading.cpu_percent.min(100),
+            memory_percent: reading.memory_percent.min(100),
+            memory_used_bytes: reading.memory_used_bytes.min(reading.memory_total_bytes),
+            memory_total_bytes: reading.memory_total_bytes,
+            ts: now,
+        };
+        let body = serde_json::to_value(body).ok()?;
+        Some(Frame::new(
+            FrameKind::LoadUpdate,
+            fresh_mid(),
+            now,
+            None,
+            body,
+        ))
+    }
+
     async fn tick(&mut self, now: i64, sender: &mut WsSender) {
         self.creds.remove_expired(now);
+        if let Some(reading) = self.load_sampler.sample(now) {
+            self.local_memory_frozen =
+                next_memory_frozen(self.local_memory_frozen, reading.memory_percent);
+            self.last_load = Some(reading);
+        }
         let mut frames = self.due_remove_frames(now);
         if let Some(active) = self.backend.active().cloned() {
             let _ = self.maybe_scale_active(now);
+            let min_live = self.scheduler_target_slots.unwrap_or(1).max(1) as usize;
             let _ = self.pool.shrink_idle(
                 &active.backend_id,
                 active.revision,
                 now,
                 self.policy.idle_timeout_ms,
+                min_live,
             );
         }
         frames.push(self.capacity_frame(now));
+        if let Some(reading) = self.last_load.clone() {
+            if let Some(frame) = self.load_update_frame(&reading, now) {
+                self.last_load_report_ms = now;
+                frames.push(frame);
+            }
+        }
         if now.saturating_sub(self.last_lease_request_ms) >= 60_000 {
             self.last_lease_request_ms = now;
             let body = LeaseExpiry {
@@ -791,6 +889,7 @@ impl Supervisor {
                 let body: BackendActivate = parse_body(&frame.body)?;
                 self.handle_activate(body, now).await
             }
+            FrameKind::ScaleCommand => self.handle_scale_command(frame, now),
             FrameKind::BackendRetire => {
                 verify_control_signature(
                     "backend.retire",
@@ -853,6 +952,109 @@ impl Supervisor {
                 Ok(Vec::new())
             }
             _ => Ok(Vec::new()),
+        }
+    }
+
+    fn scale_ack_frame(
+        &self,
+        cmd: &ScaleCommand,
+        status: &str,
+        reason: Option<&str>,
+        now: i64,
+    ) -> Frame {
+        let body = ScaleAck {
+            command_id: cmd.command_id.clone(),
+            backend_id: cmd.backend_id.clone(),
+            revision: cmd.revision,
+            status: status.to_owned(),
+            target_slots: cmd.target_slots,
+            max_slots: cmd.max_slots,
+            reason: reason.map(str::to_owned),
+        };
+        Frame::new(
+            FrameKind::ScaleAck,
+            fresh_mid(),
+            now,
+            None,
+            serde_json::to_value(body).unwrap_or(Value::Null),
+        )
+    }
+
+    fn handle_scale_command(&mut self, frame: &Frame, now: i64) -> Result<Vec<Frame>, String> {
+        verify_control_signature(
+            "scale.command",
+            &frame.mid,
+            frame.ts,
+            &frame.body,
+            &self.scheduler_pub,
+        )
+        .map_err(|_| "protocol: unauthorized".to_owned())?;
+        let cmd: ScaleCommand = parse_body(&frame.body)?;
+        if !valid_scale_command_id(&cmd.command_id) {
+            return Ok(vec![self.scale_ack_frame(
+                &cmd,
+                "rejected",
+                Some("invalid_scale_command"),
+                now,
+            )]);
+        }
+        let active_matches = self.backend.active().is_some_and(|active| {
+            active.backend_id == cmd.backend_id && active.revision == cmd.revision
+        }) && !self.backend.is_tombstoned(&cmd.backend_id, cmd.revision)
+            && self
+                .backend
+                .record(&cmd.backend_id, cmd.revision)
+                .is_some_and(|record| !record.retired);
+        if !active_matches {
+            return Ok(vec![self.scale_ack_frame(
+                &cmd,
+                "rejected",
+                Some("revision_mismatch"),
+                now,
+            )]);
+        }
+        if cmd.target_slots < MIN_SCALE_SLOTS
+            || cmd.target_slots > cmd.max_slots
+            || cmd.max_slots > MAX_SCALE_SLOTS
+        {
+            return Ok(vec![self.scale_ack_frame(
+                &cmd,
+                "rejected",
+                Some("scale_limit_exceeded"),
+                now,
+            )]);
+        }
+        match self.pool.set_target_slots(
+            &cmd.backend_id,
+            cmd.revision,
+            cmd.target_slots as usize,
+            now,
+        ) {
+            Ok(outcome) => {
+                self.policy.max_slots = cmd.max_slots as usize;
+                self.scheduler_target_slots = Some(cmd.target_slots);
+                self.scale_high_key = None;
+                self.scale_high_since_ms = None;
+                eprintln!(
+                    "executor scale command applied: {} target={} max={} added={} removed_ready={} draining={}",
+                    cmd.command_id,
+                    cmd.target_slots,
+                    cmd.max_slots,
+                    outcome.added,
+                    outcome.removed_ready,
+                    outcome.marked_draining
+                );
+                Ok(vec![
+                    self.scale_ack_frame(&cmd, "applied", None, now),
+                    self.capacity_frame(now),
+                ])
+            }
+            Err(error) => Ok(vec![self.scale_ack_frame(
+                &cmd,
+                "rejected",
+                Some(&error),
+                now,
+            )]),
         }
     }
 
@@ -1026,6 +1228,12 @@ impl Supervisor {
                 let _ = self
                     .pool
                     .ensure_baseline(&body.backend_id, body.revision, now);
+                // A new active revision starts from the local defaults; the
+                // scheduler reconciles target/max from its desired table.
+                self.scheduler_target_slots = None;
+                self.policy = ScalePolicy::default();
+                self.scale_high_key = None;
+                self.scale_high_since_ms = None;
                 Ok(vec![
                     response(
                         FrameKind::BackendActivateAck,
@@ -2722,5 +2930,255 @@ mod tests {
         assert_eq!(sup.scale_high_key, Some(("gvx-test".to_owned(), 1)));
         assert_eq!(sup.scale_high_since_ms, Some(2_010));
         assert_eq!(sup.maybe_scale_active(2_021).as_deref(), Some("slot-4"));
+    }
+
+    #[tokio::test]
+    async fn signed_scale_command_applies_target_and_max_and_emits_capacity() {
+        let (_dir, mut sup, sched_seed, _task_seed) = fixture().await;
+        let now = now_ms();
+        let cmd = signed_control(
+            &sched_seed,
+            "scale.command",
+            json!({
+                "command_id": "sc_0123456789abcdef01234567",
+                "backend_id": "gvx-test",
+                "revision": 1,
+                "target_slots": 3,
+                "max_slots": 6,
+                "reason": "auto:load_low"
+            }),
+        );
+        let out = sup.handle_frame(cmd.clone(), now).await.unwrap();
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].frame_kind(), Some(FrameKind::ScaleAck));
+        assert_eq!(out[0].body["status"], "applied");
+        assert_eq!(out[0].body["target_slots"], 3);
+        assert_eq!(out[0].body["max_slots"], 6);
+        assert!(out[0].body.get("reason").is_none());
+        assert_eq!(out[1].frame_kind(), Some(FrameKind::CapacityUpdate));
+        assert_eq!(sup.pool.capacity("gvx-test", 1).unwrap().total, 3);
+        assert_eq!(sup.policy.max_slots, 6);
+        assert_eq!(sup.scheduler_target_slots, Some(3));
+
+        let replay = sup.handle_frame(cmd, now).await.unwrap();
+        assert_eq!(replay.len(), 1);
+        assert_eq!(replay[0].resent, Some(true));
+        assert_eq!(replay[0].body["status"], "applied");
+        assert_eq!(sup.pool.capacity("gvx-test", 1).unwrap().total, 3);
+
+        // Local shrink honours the scheduler floor instead of 1.
+        let removed = sup
+            .pool
+            .shrink_idle(
+                "gvx-test",
+                1,
+                100_000,
+                1,
+                sup.scheduler_target_slots.unwrap_or(1).max(1) as usize,
+            )
+            .unwrap();
+        assert!(removed.is_empty());
+        assert_eq!(sup.pool.capacity("gvx-test", 1).unwrap().total, 3);
+    }
+
+    #[tokio::test]
+    async fn scale_command_rejects_bad_bounds_mismatch_and_unsigned_without_changes() {
+        let (_dir, mut sup, sched_seed, _task_seed) = fixture().await;
+        let now = now_ms();
+        let base = |target: u64, max: u64| {
+            json!({
+                "command_id": "sc_0123456789abcdef01234567",
+                "backend_id": "gvx-test",
+                "revision": 1,
+                "target_slots": target,
+                "max_slots": max,
+                "reason": "test"
+            })
+        };
+        for (target, max) in [(0u64, 6u64), (7, 6), (1, 65), (2, 1)] {
+            let cmd = signed_control(&sched_seed, "scale.command", base(target, max));
+            let out = sup.handle_frame(cmd, now).await.unwrap();
+            assert_eq!(out.len(), 1);
+            assert_eq!(out[0].body["status"], "rejected");
+            assert_eq!(out[0].body["reason"], "scale_limit_exceeded");
+        }
+        let mut fields = base(2, 4);
+        fields["revision"] = json!(2);
+        let out = sup
+            .handle_frame(signed_control(&sched_seed, "scale.command", fields), now)
+            .await
+            .unwrap();
+        assert_eq!(out[0].body["reason"], "revision_mismatch");
+
+        let mut fields = base(2, 4);
+        fields["backend_id"] = json!("other");
+        let out = sup
+            .handle_frame(signed_control(&sched_seed, "scale.command", fields), now)
+            .await
+            .unwrap();
+        assert_eq!(out[0].body["reason"], "revision_mismatch");
+
+        let mut fields = base(2, 4);
+        fields["command_id"] = json!("bad id!");
+        let out = sup
+            .handle_frame(signed_control(&sched_seed, "scale.command", fields), now)
+            .await
+            .unwrap();
+        assert_eq!(out[0].body["reason"], "invalid_scale_command");
+
+        let wrong_key = signed_control(&"00".repeat(32), "scale.command", base(2, 4));
+        let error = sup.handle_frame(wrong_key, now).await.unwrap_err();
+        assert_eq!(error, "protocol: unauthorized");
+
+        let mut unsigned = base(2, 4);
+        unsigned["sig"] = json!("00");
+        let frame = Frame::new(FrameKind::ScaleCommand, fresh_mid(), now, None, unsigned);
+        let error = sup.handle_frame(frame, now).await.unwrap_err();
+        assert_eq!(error, "protocol: unauthorized");
+
+        assert_eq!(sup.pool.capacity("gvx-test", 1).unwrap().total, 1);
+        assert_eq!(sup.policy.max_slots, 6);
+        assert_eq!(sup.scheduler_target_slots, None);
+    }
+
+    #[tokio::test]
+    async fn lowering_scale_target_drains_busy_slots_without_killing_tasks() {
+        let (_dir, mut sup, sched_seed, _task_seed) = fixture().await;
+        let now = now_ms();
+        let up = signed_control(
+            &sched_seed,
+            "scale.command",
+            json!({
+                "command_id": "sc_aaaaaaaaaaaaaaaaaaaaaaaa",
+                "backend_id": "gvx-test", "revision": 1,
+                "target_slots": 3, "max_slots": 6, "reason": "test"
+            }),
+        );
+        sup.handle_frame(up, now).await.unwrap();
+        assert_eq!(
+            sup.pool
+                .reserve("gvx-test", 1, "task-1", 20)
+                .unwrap()
+                .as_deref(),
+            Some("slot-1")
+        );
+        assert_eq!(
+            sup.pool
+                .reserve("gvx-test", 1, "task-2", 21)
+                .unwrap()
+                .as_deref(),
+            Some("slot-2")
+        );
+        let down = signed_control(
+            &sched_seed,
+            "scale.command",
+            json!({
+                "command_id": "sc_bbbbbbbbbbbbbbbbbbbbbbbb",
+                "backend_id": "gvx-test", "revision": 1,
+                "target_slots": 1, "max_slots": 4, "reason": "admin"
+            }),
+        );
+        let out = sup.handle_frame(down, now + 1).await.unwrap();
+        assert_eq!(out[0].body["status"], "applied");
+        let cap = sup.pool.capacity("gvx-test", 1).unwrap();
+        assert_eq!((cap.total, cap.busy, cap.free), (1, 1, 0));
+        let draining: Vec<(String, Option<String>)> = sup
+            .pool
+            .slots()
+            .iter()
+            .filter(|slot| slot.state == "draining")
+            .map(|slot| (slot.slot_id.clone(), slot.task_id.clone()))
+            .collect();
+        assert_eq!(draining.len(), 1);
+        assert_eq!(draining[0].1.as_deref(), Some("task-1"));
+        sup.pool.release(&draining[0].0, 30).unwrap();
+        assert_eq!(sup.pool.capacity("gvx-test", 1).unwrap().total, 1);
+        assert_eq!(sup.scheduler_target_slots, Some(1));
+        assert_eq!(sup.policy.max_slots, 4);
+    }
+
+    #[tokio::test]
+    async fn local_scale_guard_freezes_at_80_and_thaws_below_50_with_cpu_cap() {
+        let (_dir, mut sup, _sched, _task_seed) = fixture().await;
+        assert!(!next_memory_frozen(false, 79));
+        assert!(next_memory_frozen(false, 80));
+        assert!(next_memory_frozen(true, 60));
+        assert!(next_memory_frozen(true, 50));
+        assert!(!next_memory_frozen(true, 49));
+
+        sup.policy = ScalePolicy {
+            max_slots: 3,
+            high_water_percent: 70,
+            sustain_ms: 10,
+            idle_timeout_ms: 60_000,
+        };
+        let t0 = 1_000;
+        let s1 = sup.pool.reserve("gvx-test", 1, "task-1", t0).unwrap();
+        assert_eq!(s1.as_deref(), Some("slot-1"));
+        let reading = |cpu: u64, memory: u64| LoadReading {
+            cpu_percent: cpu,
+            memory_percent: memory,
+            memory_used_bytes: memory,
+            memory_total_bytes: 100,
+            sampled_at_ms: t0,
+        };
+        sup.last_load = Some(reading(10, 85));
+        sup.local_memory_frozen = next_memory_frozen(sup.local_memory_frozen, 85);
+        assert!(sup.local_memory_frozen);
+        assert_eq!(sup.maybe_scale_active(t0), None);
+        assert_eq!(sup.maybe_scale_active(t0 + 5), None);
+        assert_eq!(sup.maybe_scale_active(t0 + 11), None);
+
+        sup.last_load = Some(reading(10, 60));
+        sup.local_memory_frozen = next_memory_frozen(sup.local_memory_frozen, 60);
+        assert!(sup.local_memory_frozen);
+        assert_eq!(sup.maybe_scale_active(t0 + 20), None);
+
+        sup.last_load = Some(reading(90, 49));
+        sup.local_memory_frozen = next_memory_frozen(sup.local_memory_frozen, 49);
+        assert!(!sup.local_memory_frozen);
+        assert_eq!(sup.maybe_scale_active(t0 + 30), None);
+
+        sup.last_load = Some(reading(50, 49));
+        assert_eq!(sup.maybe_scale_active(t0 + 40), None);
+        assert_eq!(sup.maybe_scale_active(t0 + 51).as_deref(), Some("slot-2"));
+        assert_eq!(sup.pool.capacity("gvx-test", 1).unwrap().total, 2);
+    }
+
+    #[tokio::test]
+    async fn load_update_frame_reports_integers_every_interval() {
+        let (_dir, sup, _sched, _task_seed) = fixture().await;
+        let reading = LoadReading {
+            cpu_percent: 35,
+            memory_percent: 62,
+            memory_used_bytes: 1063,
+            memory_total_bytes: 1718,
+            sampled_at_ms: 1_000,
+        };
+        let t0 = sup.last_load_report_ms;
+        assert!(sup.load_update_frame(&reading, t0 + 4_999).is_none());
+        let frame = sup.load_update_frame(&reading, t0 + 5_000).unwrap();
+        assert_eq!(frame.frame_kind(), Some(FrameKind::LoadUpdate));
+        assert_eq!(frame.ack, None);
+        assert_eq!(frame.resent, None);
+        assert_eq!(frame.body["node_id"], sup.node_id);
+        assert_eq!(frame.body["cpu_percent"], 35);
+        assert_eq!(frame.body["memory_percent"], 62);
+        assert_eq!(frame.body["memory_used_bytes"], 1063);
+        assert_eq!(frame.body["memory_total_bytes"], 1718);
+        assert_eq!(frame.body["ts"], t0 + 5_000);
+        assert_eq!(frame.body.as_object().unwrap().len(), 6);
+
+        let wild = LoadReading {
+            cpu_percent: 200,
+            memory_percent: 150,
+            memory_used_bytes: 2000,
+            memory_total_bytes: 1000,
+            sampled_at_ms: 2_000,
+        };
+        let frame = sup.load_update_frame(&wild, t0 + 5_001).unwrap();
+        assert_eq!(frame.body["cpu_percent"], 100);
+        assert_eq!(frame.body["memory_percent"], 100);
+        assert_eq!(frame.body["memory_used_bytes"], 1000);
     }
 }

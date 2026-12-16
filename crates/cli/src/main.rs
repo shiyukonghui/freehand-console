@@ -495,6 +495,13 @@ fn print_status_text(s: &fh_node::snapshot::StatusSnapshot) {
         s.plans.len(),
         s.pending_outbox
     );
+    match &s.load {
+        Some(load) => println!(
+            "load: cpu={}% memory={}% (used {} bytes / total {} bytes)",
+            load.cpu_percent, load.memory_percent, load.memory_used_bytes, load.memory_total_bytes
+        ),
+        None => println!("load: unavailable"),
+    }
     if let Some(error) = &s.last_error {
         println!("last error: {error}");
     }

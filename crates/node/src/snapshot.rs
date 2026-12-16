@@ -28,6 +28,8 @@ pub struct StatusSnapshot {
     #[serde(default)]
     pub plans: Vec<PlanSnapshot>,
     #[serde(default)]
+    pub load: Option<LoadSnapshot>,
+    #[serde(default)]
     pub pending_outbox: usize,
     #[serde(default)]
     pub last_error: Option<String>,
@@ -49,10 +51,21 @@ impl StatusSnapshot {
             slots: Vec::new(),
             tasks: Vec::new(),
             plans: Vec::new(),
+            load: None,
             pending_outbox: 0,
             last_error: None,
         }
     }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct LoadSnapshot {
+    pub cpu_percent: u64,
+    pub memory_percent: u64,
+    pub memory_used_bytes: u64,
+    pub memory_total_bytes: u64,
+    pub sampled_at_ms: i64,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -210,5 +223,25 @@ mod tests {
             snapshot_health(&loaded, 20_000, STATUS_MAX_AGE_MS),
             SnapshotHealth::Stale { age_ms: 19_000 }
         );
+    }
+
+    #[test]
+    fn load_snapshot_round_trips_and_missing_field_defaults_to_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::new(dir.path());
+        let mut snapshot = StatusSnapshot::new("n_1".into(), 1000);
+        snapshot.load = Some(LoadSnapshot {
+            cpu_percent: 35,
+            memory_percent: 62,
+            memory_used_bytes: 1063,
+            memory_total_bytes: 1718,
+            sampled_at_ms: 1000,
+        });
+        write_snapshot(&paths, &snapshot).unwrap();
+        let loaded = read_snapshot(&paths).unwrap().unwrap();
+        assert_eq!(loaded.load, snapshot.load);
+        let legacy = r#"{"schema":1,"node_id":"n_1","pid":1,"started_at_ms":1,"heartbeat_ms":1,"connection":{"state":"connected"}}"#;
+        let parsed: StatusSnapshot = serde_json::from_str(legacy).unwrap();
+        assert_eq!(parsed.load, None);
     }
 }

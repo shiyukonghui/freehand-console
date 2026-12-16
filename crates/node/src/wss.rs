@@ -205,7 +205,13 @@ pub fn hello_for(node_id: &str) -> Hello {
     Hello {
         v: VERSION,
         node_id: node_id.to_owned(),
-        caps: vec!["gvx".into(), "sha256".into(), "chunked".into()],
+        caps: vec![
+            "gvx".into(),
+            "sha256".into(),
+            "chunked".into(),
+            "load".into(),
+            "scale".into(),
+        ],
         client_nonce: hex::encode(nonce),
     }
 }
@@ -312,7 +318,7 @@ mod tests {
         let b = hello_for("node");
         assert_eq!(a.v, 1);
         assert_eq!(a.node_id, "node");
-        assert_eq!(a.caps, vec!["gvx", "sha256", "chunked"]);
+        assert_eq!(a.caps, vec!["gvx", "sha256", "chunked", "load", "scale"]);
         assert!(!a.client_nonce.is_empty());
         assert_ne!(a.client_nonce, b.client_nonce);
     }

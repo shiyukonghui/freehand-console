@@ -465,6 +465,45 @@ pub struct ArtifactUploaded {
     pub status: String,
 }
 
+pub const MIN_SCALE_SLOTS: u64 = 1;
+pub const MAX_SCALE_SLOTS: u64 = 64;
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct LoadUpdate {
+    pub node_id: String,
+    pub cpu_percent: u64,
+    pub memory_percent: u64,
+    pub memory_used_bytes: u64,
+    pub memory_total_bytes: u64,
+    pub ts: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ScaleCommand {
+    pub command_id: String,
+    pub backend_id: String,
+    pub revision: u64,
+    pub target_slots: u64,
+    pub max_slots: u64,
+    pub reason: String,
+    pub sig: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ScaleAck {
+    pub command_id: String,
+    pub backend_id: String,
+    pub revision: u64,
+    pub status: String,
+    pub target_slots: u64,
+    pub max_slots: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -526,5 +565,67 @@ mod tests {
         let encoded = serde_json::to_value(&parsed).unwrap();
         let again: TaskAssign = serde_json::from_value(encoded).unwrap();
         assert_eq!(again, parsed);
+    }
+
+    #[test]
+    fn load_update_round_trips_and_rejects_unknown_fields() {
+        let update = LoadUpdate {
+            node_id: "n_1".into(),
+            cpu_percent: 35,
+            memory_percent: 62,
+            memory_used_bytes: 1063,
+            memory_total_bytes: 1718,
+            ts: 1_765_000_000_000,
+        };
+        let value = serde_json::to_value(&update).unwrap();
+        assert_eq!(
+            serde_json::from_value::<LoadUpdate>(value.clone()).unwrap(),
+            update
+        );
+        let mut extra = value;
+        extra["extra"] = serde_json::json!(1);
+        assert!(serde_json::from_value::<LoadUpdate>(extra).is_err());
+    }
+
+    #[test]
+    fn scale_command_and_ack_round_trip_with_strict_fields() {
+        let command = ScaleCommand {
+            command_id: "sc_0123456789abcdef01234567".into(),
+            backend_id: "gvx-win-amd64".into(),
+            revision: 37,
+            target_slots: 3,
+            max_slots: 6,
+            reason: "auto:load_low".into(),
+            sig: "00".repeat(64),
+        };
+        let value = serde_json::to_value(&command).unwrap();
+        assert_eq!(
+            serde_json::from_value::<ScaleCommand>(value.clone()).unwrap(),
+            command
+        );
+        let mut extra = value;
+        extra["extra"] = serde_json::json!(true);
+        assert!(serde_json::from_value::<ScaleCommand>(extra).is_err());
+
+        let ack = ScaleAck {
+            command_id: command.command_id.clone(),
+            backend_id: command.backend_id.clone(),
+            revision: 37,
+            status: "applied".into(),
+            target_slots: 3,
+            max_slots: 6,
+            reason: None,
+        };
+        let value = serde_json::to_value(&ack).unwrap();
+        assert!(value.get("reason").is_none());
+        assert_eq!(serde_json::from_value::<ScaleAck>(value).unwrap(), ack);
+        let rejected: ScaleAck = serde_json::from_value(serde_json::json!({
+            "command_id": command.command_id, "backend_id": command.backend_id,
+            "revision": 37, "status": "rejected", "target_slots": 3, "max_slots": 6,
+            "reason": "scale_limit_exceeded"
+        }))
+        .unwrap();
+        assert_eq!(rejected.reason.as_deref(), Some("scale_limit_exceeded"));
+        assert_eq!((MIN_SCALE_SLOTS, MAX_SCALE_SLOTS), (1, 64));
     }
 }
