@@ -158,6 +158,26 @@ pub async fn run_node_with_options(
     supervisor.run().await
 }
 
+fn insert_progress_url(meta: Option<serde_json::Value>, url: String) -> serde_json::Value {
+    match meta {
+        Some(serde_json::Value::Object(mut map)) => {
+            map.insert("progress_url".to_owned(), serde_json::Value::String(url));
+            serde_json::Value::Object(map)
+        }
+        Some(other) => serde_json::json!({"progress_url": url, "meta": other}),
+        None => serde_json::json!({"progress_url": url}),
+    }
+}
+
+impl Drop for Supervisor {
+    fn drop(&mut self) {
+        for viewer in &mut self.progress_viewers {
+            let _ = viewer.child.kill();
+            let _ = viewer.child.wait();
+        }
+    }
+}
+
 struct Supervisor {
     paths: RuntimePaths,
     node_id: String,
@@ -192,6 +212,7 @@ struct Supervisor {
     tls_root: Option<Vec<u8>>,
     executor: Arc<dyn TaskExecutor>,
     downloads: HashMap<(String, u64), DownloadTracker>,
+    progress_viewers: Vec<crate::progress::ProgressViewer>,
 }
 
 #[derive(Default)]
@@ -307,6 +328,7 @@ impl Supervisor {
             tls_root,
             executor,
             downloads: HashMap::new(),
+            progress_viewers: Vec::new(),
         })
     }
 
@@ -2105,6 +2127,14 @@ impl Supervisor {
                 let result_head = redact(result_head);
                 let meta =
                     attach_model_attempts(meta, &attempts).map(|value| redact_json(&redact, value));
+                let meta = match crate::progress::spawn_progress_viewer(dir) {
+                    Some(viewer) => {
+                        let url = viewer.url.clone();
+                        self.progress_viewers.push(viewer);
+                        Some(insert_progress_url(meta, url))
+                    }
+                    None => meta,
+                };
                 let body = TaskFinished {
                     task_id: task_id.clone(),
                     request_id: request_id.clone(),

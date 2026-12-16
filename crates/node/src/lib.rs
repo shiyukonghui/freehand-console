@@ -7,6 +7,7 @@ pub mod driver;
 pub mod load;
 pub mod outbox;
 pub mod pool;
+pub mod progress;
 pub mod remove;
 pub mod runtime;
 pub mod snapshot;
