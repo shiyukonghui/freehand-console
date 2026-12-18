@@ -329,6 +329,101 @@ pub struct TaskModelCandidate {
     pub api_key_env: String,
 }
 
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceCredential {
+    pub username: String,
+    pub token: String,
+    pub expires_at: i64,
+}
+
+impl std::fmt::Debug for WorkspaceCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkspaceCredential")
+            .field("username", &self.username)
+            .field("token", &"<redacted>")
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceGrant {
+    pub grant_id: String,
+    pub task_id: String,
+    pub request_id: String,
+    pub conn_id: String,
+    pub workspace_id: String,
+    pub repo_id: i64,
+    pub repo_name: String,
+    pub repo_url: String,
+    pub base_ref: String,
+    pub base_commit: String,
+    pub mode: String,
+    pub branch: String,
+    pub agent_user_id: i64,
+    pub agent_account: String,
+    pub protected_paths: Vec<String>,
+    #[serde(default)]
+    pub credential: Option<WorkspaceCredential>,
+    pub expires_at: i64,
+    pub sig: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceReady {
+    pub task_id: String,
+    pub request_id: String,
+    pub workspace_id: String,
+    pub base_commit: String,
+    pub branch: String,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TaskEnvCredential {
+    pub name: String,
+    pub value: String,
+    pub expires_at: i64,
+}
+
+impl std::fmt::Debug for TaskEnvCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TaskEnvCredential")
+            .field("name", &self.name)
+            .field("value", &"<redacted>")
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TaskCredential {
+    pub task_id: String,
+    pub request_id: String,
+    pub conn_id: String,
+    pub env: Vec<TaskEnvCredential>,
+    pub sig: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceFinished {
+    pub workspace_id: String,
+    pub state: String,
+    #[serde(default)]
+    pub base_commit: String,
+    #[serde(default)]
+    pub head_commit: String,
+    #[serde(default)]
+    pub branch: String,
+    #[serde(default)]
+    pub error: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct TaskAssign {
@@ -406,6 +501,8 @@ pub struct TaskFinished {
     pub artifacts: Vec<ResultArtifact>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub progress: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<WorkspaceFinished>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -674,6 +771,7 @@ mod tests {
             elapsed_ms: 5,
             artifacts: Vec::new(),
             progress: Some(serde_json::json!({"v": 1, "kind": "final", "status": "done"})),
+            workspace: None,
         };
         let value = serde_json::to_value(&finished).unwrap();
         assert_eq!(value["progress"]["kind"], "final");

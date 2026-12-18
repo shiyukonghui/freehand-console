@@ -457,6 +457,15 @@ rungvx run -image <revision>/artifacts/images/<image-name>
 
 **按容量下发的调度器责任**：调度器只能向某 `(backend_id, revision)` 的 `free > 0` 的 console 下发对应 revision 的 `task.assign`；由于上报延迟仍可能并发到达多个任务，console 在 `reserve` 时二次检查，没有匹配 `ready` 槽的第二个任务回 `no_capacity`（不排队、不占账本/记录）。调度器可按自己的策略重试，注意换新 `request_id` 或同一任务重投。
 
+### 3.4.1 项目代码仓库工作区与任务凭据（D-044）
+
+- 统一新协议（不兼容旧通讯器，无 hello.caps 门禁）：scheduler 对带 `agent_user_id` 的任务在 `task.assign` 前发送签名 `task.credential`，env 名 `WORLDTODO_API_TOKEN` 由通讯器通过现有 `-e <NAME>` 机制注入 rungvx 子进程环境（值不出现在 argv；凭证不写磁盘）；prompt 只说明环境变量。
+- 对存在 `task_workspaces` 账本行的任务，scheduler 在 `task.assign` 前发送签名 `workspace.grant`；签名域 `workspace.grant|{mid}|{ts}|{canonical_json(body 去掉 sig)}`（task.credential 同范式），验签公钥为固定 `scheduler_pub`。`WorkspaceGrant`/`WorkspaceCredential`/`TaskCredential` 的 Debug 对 token/value 脱敏，禁止日志/status/落盘。
+- 通讯器 `Supervisor` 仅在内存按 `(task_id, request_id)` 暂存 grant/credential；过期/重复/未知/conn_id 不匹配丢弃；`task.assign` 到达时消费。worker 在每次模型尝试前于宿主侧准备 `attempt_dir/repo`（`base_commit` 为空时用 `git clone --no-checkout --no-tags --depth 1 --branch <base_ref>` 浅克隆默认分支，避免大型仓库克隆超信封新鲜度窗口；`base_commit` 固定时用全量克隆并校验对象存在；随后固定 SHA，写模式建任务分支 `wt/task-<id>/a<attempt>`）并发送 `workspace.ready`；容器经既有 `/session` 挂载看到 `/session/repo`。
+- 宿主 git 使用清洁环境（`GIT_TERMINAL_PROMPT=0`、`GIT_CONFIG_NOSYSTEM=1`、空 `GIT_CONFIG_GLOBAL`、`-c core.hooksPath=<空目录>`、`-c credential.helper=`），凭据仅经 `GIT_ASKPASS=<fh-console>` + `FH_GIT_ASKPASS=1`/`FH_GIT_ASKPASS_USERNAME`/`FH_GIT_ASKPASS_TOKEN` 环境变量传入；CLI 在正常命令解析前处理 askpass 模式。
+- 任务成功且写模式：宿主补提交工作树改动、校验 HEAD 为 base 后代、校验保护路径 glob（** / * / ?）后以 `git push --porcelain origin HEAD:refs/heads/<branch>` 非 force 推送；只读模式或失败/取消/超时不推送；终态清理 `repo/`。`task.finished.workspace` 回报 `{workspace_id, state: pushed|done|failed|push_failed|released, base_commit, head_commit, branch, error}` 并进入 outbox 重发；调度器据此更新账本终态。
+- 兼容策略：系统尚未启用，本协议不保留旧通讯器兼容分支/能力门禁；worldTodo 与全部 fh-console 须同步升级。旧 ledger 文件可直接清理重建。
+
 ### 3.5 FHTP 消息表（当前实现）
 
 | 方向 | type | body 字段（严格结构） | 当前行为 |
@@ -465,7 +474,10 @@ rungvx run -image <revision>/artifacts/images/<image-name>
 | C→S | `task.accepted` | `{task_id, request_id, sandbox}` | `sandbox` 为逻辑 `slot-N`；校验通过并占用槽后发送（或幂等重投返回已有槽） |
 | C→S | `task.started` | `{task_id, request_id, ts}` | 首次实际子进程 spawn 并写入 stdin 后发送 |
 | C→S | `task.progress` | `{items:[{task_id, request_id, seq, attempt, kind:"snapshot", ts, turn?, snapshot}]}` | 运行中进度批量快照；每节点约每 2 s 最多一帧（items ≤64、目标 ≤512 KiB）；best-effort、不进 outbox、无 ack、无应答；见 §3.5.1 |
-| C→S | `task.finished` | `{task_id, request_id, envelope_id, terminal_line, exit_code, result_head, meta, session_digest, elapsed_ms, artifacts, progress?}` | 终态帧；写 outbox 并发送；`progress` 为可选终态进度快照（≤128 KiB，带 `seq`）；字段见 §3.2 |
+| C→S | `task.finished` | `{task_id, request_id, envelope_id, terminal_line, exit_code, result_head, meta, session_digest, elapsed_ms, artifacts, progress?, workspace?}` | 终态帧；写 outbox 并发送；`progress` 为可选终态进度快照（≤128 KiB，带 `seq`）；`workspace` 仅有工作区任务携带（见 §3.4.1）；字段见 §3.2 |
+| S→C | `task.credential` | `{task_id, request_id, conn_id, env:[{name, value, expires_at}], sig}` | 必须 scheduler 控制签名；仅内存暂存、单次消费、TTL 到期清理；token 不落盘/不进 prompt；见 §3.4.1 |
+| S→C | `workspace.grant` | `{grant_id, task_id, request_id, conn_id, workspace_id, repo_id, repo_name, repo_url, base_ref, base_commit, mode, branch, agent_user_id, agent_account, protected_paths:[...], credential:{username, token, expires_at}\|null, expires_at, sig}` | 必须 scheduler 控制签名；在 `task.assign` 前发送；凭证只驻留通讯器内存/宿主 git 子进程；见 §3.4.1 |
+| C→S | `workspace.ready` | `{task_id, request_id, workspace_id, base_commit, branch}` | 宿主侧检出固定 commit 后上报；best-effort，不进 outbox |
 | C→S | `task.cancelled` | `{task_id, request_id, partial_artifacts:[{role,path,digest,size}]}` | 取消分支完成时发送；不进 outbox |
 | S→C | `task.ack` / `task.reject` | `{task_id, request_id, reason?}` | 两者都按 `TaskAck` 解析；用于删除 outbox 中匹配的未确认 `task.finished`；无应答 |
 | S→C | `task.cancel` | `{task_id, request_id, reason, sig}` | 必须控制签名；触发活动任务取消，无立即应答 |

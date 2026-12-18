@@ -1,7 +1,7 @@
 use crate::backend::sha256_file;
 use crate::snapshot::TaskSnapshot;
 use crate::storage::{RuntimePaths, atomic_write_json, read_json};
-use fh_protocol::messages::ResultArtifact;
+use fh_protocol::messages::{ResultArtifact, WorkspaceFinished};
 use fh_protocol::secret::SecretString;
 use fh_protocol::sign::sha256_hex;
 use serde::{Deserialize, Serialize};
@@ -31,6 +31,8 @@ pub struct TaskRecord {
     pub session_dir: Option<String>,
     #[serde(default)]
     pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<WorkspaceFinished>,
 }
 
 pub struct TaskStore {
@@ -337,6 +339,7 @@ mod tests {
                 finished_at_ms: None,
                 session_dir: None,
                 detail: None,
+                workspace: None,
             })
             .unwrap();
         let mut reopened = TaskStore::open(&paths).unwrap();

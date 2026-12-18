@@ -64,9 +64,12 @@ pub fn build_client_with_root(extra_root_der: Option<&[u8]>) -> Result<reqwest::
             .map_err(|error| format!("parse extra TLS root: {error}"))?;
         builder = builder.add_root_certificate(certificate);
     }
-    builder
-        .build()
-        .map_err(|error| format!("build HTTPS client: {error}"))
+    builder.build().map_err(|error| {
+        format!(
+            "build HTTPS client: {error} (source={:?})",
+            std::error::Error::source(&error)
+        )
+    })
 }
 
 fn validate_download_url(raw: &str) -> Result<(), DownloadError> {

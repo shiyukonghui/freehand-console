@@ -34,6 +34,8 @@ pub struct TaskSpec {
     pub credential: Option<SecretString>,
     pub deadline: Duration,
     pub model_override: Option<TaskModelOverride>,
+    /// Additional non-model env credentials injected for this task (e.g. WORLDTODO_API_TOKEN).
+    pub extra_env: Vec<(String, SecretString)>,
 }
 
 #[derive(Debug)]
@@ -108,6 +110,10 @@ pub fn build_args(config: &TaskDriverConfig, spec: &TaskSpec) -> Vec<String> {
         "-w".to_owned(),
         "/session".to_owned(),
     ];
+    for (name, _) in &spec.extra_env {
+        args.push("-e".to_owned());
+        args.push(name.clone());
+    }
     if spec.credential.is_some() {
         let env = spec
             .model_override
@@ -190,10 +196,14 @@ pub async fn run_task(
         .as_ref()
         .map(|model| model.api_key_env.clone())
         .unwrap_or_else(|| config.api_key_env.clone());
-    let request_env = match &spec.credential {
-        Some(value) => vec![(credential_env, value.expose().to_owned())],
-        None => Vec::new(),
-    };
+    let mut request_env: Vec<(String, String)> = spec
+        .extra_env
+        .iter()
+        .map(|(name, value)| (name.clone(), value.expose().to_owned()))
+        .collect();
+    if let Some(value) = &spec.credential {
+        request_env.push((credential_env, value.expose().to_owned()));
+    }
     let mut command = Command::new(&config.rungvx);
     command.args(build_args(config, &spec));
     command.env_clear();
@@ -358,6 +368,7 @@ mod tests {
             credential: Some(SecretString::new("secret-value")),
             deadline: Duration::from_secs(30),
             model_override: None,
+            extra_env: Vec::new(),
         }
     }
 

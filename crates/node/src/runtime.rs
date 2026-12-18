@@ -13,6 +13,10 @@ use crate::tasks::{
 };
 use crate::transfer::{DownloadErrorKind, build_client_with_root, fetch_artifact};
 use crate::trust::{load_connection, load_or_create_node_id, read_api_key, trusted_matches};
+use crate::workspace::{
+    PreparedWorkspace, WorkspaceSpec, cleanup_orphan_repos, cleanup_workspace, finalize_workspace,
+    prepare_workspace,
+};
 use crate::wss::{self, Received, WsReceiver, WsSender};
 use fh_protocol::frame::{Frame, FrameKind, fresh_mid, validate_freshness};
 use fh_protocol::messages::*;
@@ -103,6 +107,13 @@ enum WorkerEvent {
         snapshot: Value,
         captured_at: i64,
     },
+    WorkspaceReady {
+        task_id: String,
+        request_id: String,
+        workspace_id: String,
+        base_commit: String,
+        branch: String,
+    },
     TaskDone {
         task_id: String,
         request_id: String,
@@ -111,6 +122,7 @@ enum WorkerEvent {
         result: Result<RunCapture, String>,
         attempts: Vec<ModelAttemptSummary>,
         attempt: u32,
+        workspace: Option<WorkspaceFinished>,
     },
     Upload {
         task_id: String,
@@ -166,6 +178,10 @@ pub async fn run_node_with_options(
     supervisor.run().await
 }
 
+struct PendingTaskEnv {
+    env: Vec<(String, SecretString, i64)>,
+}
+
 struct PendingProgress {
     request_id: String,
     attempt: u32,
@@ -196,6 +212,8 @@ struct Supervisor {
     removes: RemoveStore,
     processed: ProcessedInbound,
     creds: CredentialStore,
+    pending_workspaces: HashMap<(String, String), WorkspaceSpec>,
+    pending_task_env: HashMap<(String, String), PendingTaskEnv>,
     worker_tx: mpsc::UnboundedSender<WorkerEvent>,
     worker_rx: mpsc::UnboundedReceiver<WorkerEvent>,
     conn_id: String,
@@ -242,6 +260,7 @@ impl Supervisor {
 
     async fn open_with_options(paths: RuntimePaths, options: NodeOptions) -> Result<Self, String> {
         paths.ensure_layout()?;
+        let _ = cleanup_orphan_repos(&paths.sessions_dir());
         let node_id = load_or_create_node_id(&paths)?;
         let backend = BackendStore::open(&paths)?;
         let mut pool = ExecutorPool::open(&paths)?;
@@ -268,6 +287,13 @@ impl Supervisor {
                 .map(|dir| collect_artifacts(Path::new(dir)))
                 .transpose()?
                 .unwrap_or_default();
+            let recovered_workspace = record.workspace.clone().map(|mut ws| {
+                ws.state = "failed".to_owned();
+                if ws.error.is_empty() {
+                    ws.error = "interrupted".to_owned();
+                }
+                ws
+            });
             let body = TaskFinished {
                 task_id: record.task_id.clone(),
                 request_id: record.request_id.clone(),
@@ -283,6 +309,7 @@ impl Supervisor {
                     .unwrap_or(0),
                 artifacts,
                 progress: None,
+                workspace: recovered_workspace,
             };
             let frame = Frame::new(
                 FrameKind::TaskFinished,
@@ -315,6 +342,8 @@ impl Supervisor {
             removes,
             processed,
             creds: CredentialStore::new(),
+            pending_workspaces: HashMap::new(),
+            pending_task_env: HashMap::new(),
             worker_tx,
             worker_rx,
             conn_id: String::new(),
@@ -705,6 +734,9 @@ impl Supervisor {
 
     async fn tick(&mut self, now: i64, sender: &mut WsSender) {
         self.creds.remove_expired(now);
+        self.pending_workspaces.retain(|_, spec| !spec.expired(now));
+        self.pending_task_env
+            .retain(|_, pending| pending.env.iter().any(|(_, _, exp)| *exp > now));
         if let Some(reading) = self.load_sampler.sample(now) {
             self.local_memory_frozen =
                 next_memory_frozen(self.local_memory_frozen, reading.memory_percent);
@@ -914,6 +946,33 @@ impl Supervisor {
                 self.lease_expires_at = Some(body.expires_at);
                 Ok(Vec::new())
             }
+            FrameKind::WorkspaceGrant => {
+                verify_control_signature(
+                    "workspace.grant",
+                    &frame.mid,
+                    frame.ts,
+                    &frame.body,
+                    &self.scheduler_pub,
+                )
+                .map_err(|_| "protocol: unauthorized".to_owned())?;
+                let body: WorkspaceGrant = parse_body(&frame.body)?;
+                self.handle_workspace_grant(body, now);
+                Ok(Vec::new())
+            }
+            FrameKind::TaskCredential => {
+                verify_control_signature(
+                    "task.credential",
+                    &frame.mid,
+                    frame.ts,
+                    &frame.body,
+                    &self.scheduler_pub,
+                )
+                .map_err(|_| "protocol: unauthorized".to_owned())?;
+                let body: TaskCredential = parse_body(&frame.body)?;
+                self.handle_task_credential(body, now);
+                Ok(Vec::new())
+            }
+            FrameKind::WorkspaceReady => Ok(Vec::new()),
             FrameKind::ModelCredential => {
                 let body: ModelCredential = parse_body(&frame.body)?;
                 if !body.value.is_empty() && body.expires_at > now {
@@ -1536,6 +1595,60 @@ impl Supervisor {
         frames
     }
 
+    fn handle_workspace_grant(&mut self, body: WorkspaceGrant, now: i64) {
+        if body.conn_id != self.conn_id {
+            return;
+        }
+        match WorkspaceSpec::from_grant(body, now) {
+            Ok(spec) => {
+                if self.pending_workspaces.len() >= 64
+                    && !self
+                        .pending_workspaces
+                        .contains_key(&(spec.task_id.clone(), spec.request_id.clone()))
+                {
+                    return;
+                }
+                self.pending_workspaces
+                    .insert((spec.task_id.clone(), spec.request_id.clone()), spec);
+            }
+            Err(error) => {
+                eprintln!("workspace grant rejected: {error}");
+            }
+        }
+    }
+
+    fn handle_task_credential(&mut self, body: TaskCredential, now: i64) {
+        if body.conn_id != self.conn_id || body.task_id.is_empty() || body.request_id.is_empty() {
+            return;
+        }
+        let mut env = Vec::new();
+        for item in body.env {
+            let valid_name = !item.name.is_empty()
+                && item.name.len() <= 128
+                && item.name.bytes().enumerate().all(|(i, b)| {
+                    b.is_ascii_uppercase()
+                        || b == b'_'
+                        || (i > 0 && (b.is_ascii_lowercase() || b.is_ascii_digit()))
+                });
+            if valid_name && !item.value.is_empty() && item.expires_at > now {
+                env.push((item.name, SecretString::new(item.value), item.expires_at));
+            }
+        }
+        if !env.is_empty() {
+            if self.pending_task_env.len() >= 64
+                && !self
+                    .pending_task_env
+                    .contains_key(&(body.task_id.clone(), body.request_id.clone()))
+            {
+                return;
+            }
+            self.pending_task_env.insert(
+                (body.task_id.clone(), body.request_id.clone()),
+                PendingTaskEnv { env },
+            );
+        }
+    }
+
     async fn handle_task_assign(&mut self, body: &Value, now: i64) -> Result<Vec<Frame>, String> {
         let text = |key: &str| {
             body.get(key)
@@ -1715,6 +1828,14 @@ impl Supervisor {
                 "revision_mismatch",
             )]);
         };
+        let workspace_spec = self
+            .pending_workspaces
+            .remove(&(task_id.clone(), request_id.clone()));
+        let task_env = self
+            .pending_task_env
+            .remove(&(task_id.clone(), request_id.clone()))
+            .map(|pending| pending.env)
+            .unwrap_or_default();
         let Some(slot_id) =
             self.pool
                 .reserve(&assign.backend_id, assign.revision, &task_id, now)?
@@ -1743,6 +1864,7 @@ impl Supervisor {
             finished_at_ms: None,
             session_dir: Some(base_session_dir.display().to_string()),
             detail: None,
+            workspace: None,
         })?;
         let accepted = response(
             FrameKind::TaskAccepted,
@@ -1830,6 +1952,8 @@ impl Supervisor {
         let envelope_line = assign.envelope.clone();
         let gateway_key = assign.gateway_key.clone();
         let executor = self.executor.clone();
+        let runtime_root = self.paths.root().to_path_buf();
+        let git_bin = std::env::var("FH_GIT_BIN").unwrap_or_else(|_| "git".to_owned());
         tokio::spawn(async move {
             let total_deadline = tokio::time::Instant::now() + Duration::from_millis(deadline_ms);
             let mut attempts_meta: Vec<ModelAttemptSummary> = Vec::new();
@@ -1840,6 +1964,8 @@ impl Supervisor {
             let mut final_attempt: u32 = 0;
             let mut cancel_pending = true;
             let mut cancel_rx = cancel_rx;
+            let mut workspace_outcome: Option<WorkspaceFinished> = None;
+            let mut workspace_ready_sent = false;
             for (index, attempt) in attempts_plan.into_iter().enumerate() {
                 match attempt {
                     PreparedAttempt::Skipped(candidate) => {
@@ -1877,6 +2003,44 @@ impl Supervisor {
                         }
                         let attempt_dir = base_session_dir.join(format!("attempt-{index}"));
                         final_session_dir = attempt_dir.clone();
+                        let mut prepared_workspace: Option<PreparedWorkspace> = None;
+                        if let Some(ws_spec) = &workspace_spec {
+                            match prepare_workspace(ws_spec, &attempt_dir, &runtime_root, &git_bin)
+                                .await
+                            {
+                                Ok(prepared) => {
+                                    if !workspace_ready_sent {
+                                        workspace_ready_sent = true;
+                                        let _ = tx.send(WorkerEvent::WorkspaceReady {
+                                            task_id: done_task.clone(),
+                                            request_id: done_request.clone(),
+                                            workspace_id: ws_spec.workspace_id.clone(),
+                                            base_commit: prepared.base_commit.clone(),
+                                            branch: prepared.branch.clone(),
+                                        });
+                                    }
+                                    prepared_workspace = Some(prepared);
+                                }
+                                Err(error) => {
+                                    cleanup_workspace(&attempt_dir);
+                                    workspace_outcome = Some(WorkspaceFinished {
+                                        workspace_id: ws_spec.workspace_id.clone(),
+                                        state: "failed".to_owned(),
+                                        base_commit: String::new(),
+                                        head_commit: String::new(),
+                                        branch: ws_spec.branch.clone(),
+                                        error: error.clone(),
+                                    });
+                                    final_attempt = index as u32;
+                                    final_result = Err(format!("workspace: {error}"));
+                                    break;
+                                }
+                            }
+                        }
+                        let extra_env: Vec<(String, SecretString)> = task_env
+                            .iter()
+                            .map(|(name, value, _)| (name.clone(), value.clone()))
+                            .collect();
                         let spec = TaskSpec {
                             session_dir: attempt_dir.clone(),
                             envelope_line: envelope_line.clone(),
@@ -1884,6 +2048,7 @@ impl Supervisor {
                             credential: Some(credential),
                             deadline: remaining,
                             model_override,
+                            extra_env,
                         };
                         final_attempt = index as u32;
                         let monitor_cb_task = done_task.clone();
@@ -1971,7 +2136,29 @@ impl Supervisor {
                             cancelled,
                             status: status.to_owned(),
                         });
+                        let mut push_failed_error: Option<String> = None;
+                        if let (Some(ws_spec), Some(prepared)) =
+                            (&workspace_spec, &prepared_workspace)
+                        {
+                            let outcome = finalize_workspace(
+                                prepared,
+                                ws_spec,
+                                &runtime_root,
+                                &git_bin,
+                                succeeded,
+                            )
+                            .await;
+                            if outcome.state == "push_failed" {
+                                push_failed_error = Some(outcome.error.clone());
+                            }
+                            workspace_outcome = Some(outcome);
+                            cleanup_workspace(&attempt_dir);
+                        }
                         final_result = result;
+                        if let Some(error) = push_failed_error {
+                            final_result = Err(format!("workspace: {error}"));
+                            break;
+                        }
                         if succeeded || cancelled || timed_out {
                             break;
                         }
@@ -1986,6 +2173,7 @@ impl Supervisor {
                 result: final_result,
                 attempts: attempts_meta,
                 attempt: final_attempt,
+                workspace: workspace_outcome,
             });
         });
         Ok(vec![accepted])
@@ -2019,6 +2207,7 @@ impl Supervisor {
             elapsed_ms: 0,
             artifacts,
             progress: None,
+            workspace: None,
         };
         let frame = Frame::new(
             FrameKind::TaskFinished,
@@ -2209,6 +2398,32 @@ impl Supervisor {
                 );
                 Vec::new()
             }
+            WorkerEvent::WorkspaceReady {
+                task_id,
+                request_id,
+                workspace_id,
+                base_commit,
+                branch,
+            } => {
+                let active = self
+                    .tasks
+                    .get(&task_id)
+                    .is_some_and(|record| matches!(record.state.as_str(), "accepted" | "running"));
+                if !active {
+                    return Vec::new();
+                }
+                vec![response(
+                    FrameKind::WorkspaceReady,
+                    now,
+                    &json!({
+                        "task_id": task_id,
+                        "request_id": request_id,
+                        "workspace_id": workspace_id,
+                        "base_commit": base_commit,
+                        "branch": branch,
+                    }),
+                )]
+            }
             WorkerEvent::TaskDone {
                 task_id,
                 request_id,
@@ -2217,6 +2432,7 @@ impl Supervisor {
                 result,
                 attempts,
                 attempt: final_attempt,
+                workspace,
             } => {
                 let _ = self.cancels.remove(&task_id);
                 let _ = self.pool.release(&slot_id, now);
@@ -2224,6 +2440,9 @@ impl Supervisor {
                 self.progress_pending.remove(&task_id);
                 if let Some(mut record) = self.tasks.get(&task_id).cloned() {
                     record.session_dir = Some(session_dir.clone());
+                    if workspace.is_some() {
+                        record.workspace = workspace.clone();
+                    }
                     let _ = self.tasks.put(record);
                 }
                 let dir = Path::new(&session_dir);
@@ -2292,7 +2511,9 @@ impl Supervisor {
                 let final_progress = {
                     let last_attempt = attempts.last();
                     let model = last_attempt.map(|item| item.model.as_str()).unwrap_or("");
-                    let provider = last_attempt.map(|item| item.provider.as_str()).unwrap_or("");
+                    let provider = last_attempt
+                        .map(|item| item.provider.as_str())
+                        .unwrap_or("");
                     let snapshot = crate::progress::build_final_snapshot(
                         dir,
                         &task_id,
@@ -2324,6 +2545,7 @@ impl Supervisor {
                     elapsed_ms,
                     artifacts: if leaked { Vec::new() } else { artifacts },
                     progress: Some(final_progress),
+                    workspace,
                 };
                 let frame = Frame::new(
                     FrameKind::TaskFinished,
@@ -3402,8 +3624,11 @@ mod tests {
         let (executor, _calls) = ScriptExecutor::new(vec![ScriptOutcome::Hang]);
         let (_dir, mut sup, sched_seed, task_seed) = fixture_with_executor(Some(executor)).await;
         let now = now_ms();
-        sup.creds
-            .install("ENV_A", SecretString::new("secret-progress-value"), now + 100_000);
+        sup.creds.install(
+            "ENV_A",
+            SecretString::new("secret-progress-value"),
+            now + 100_000,
+        );
         let envelope = r#"{"v":1,"id":"t_prog","kind":"task"}"#;
         let frame = assign_frame_with_models(
             &task_seed,
@@ -3491,8 +3716,11 @@ mod tests {
         let (executor, _calls) = ScriptExecutor::new(vec![ScriptOutcome::Exit(0)]);
         let (_dir, mut sup, _sched, task_seed) = fixture_with_executor(Some(executor)).await;
         let now = now_ms();
-        sup.creds
-            .install("ENV_A", SecretString::new("secret-final-value"), now + 100_000);
+        sup.creds.install(
+            "ENV_A",
+            SecretString::new("secret-final-value"),
+            now + 100_000,
+        );
         let envelope = r#"{"v":1,"id":"t_final","kind":"task"}"#;
         let frame = assign_frame_with_models(
             &task_seed,

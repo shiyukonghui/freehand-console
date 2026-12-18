@@ -25,6 +25,16 @@ fn pub_hex(seed_hex: &str) -> String {
 
 #[tokio::main]
 async fn main() {
+    if std::env::var("FH_GIT_ASKPASS").ok().as_deref() == Some("1") {
+        let prompt = std::env::args().nth(1).unwrap_or_default().to_lowercase();
+        let value = if prompt.contains("username") {
+            std::env::var("FH_GIT_ASKPASS_USERNAME").unwrap_or_default()
+        } else {
+            std::env::var("FH_GIT_ASKPASS_TOKEN").unwrap_or_default()
+        };
+        println!("{value}");
+        return;
+    }
     let runtime_dir = env("FH_JOINT_RUNTIME_DIR");
     let paths = RuntimePaths::new(runtime_dir);
     paths.ensure_layout().expect("layout");

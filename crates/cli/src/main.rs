@@ -25,7 +25,25 @@ fn usage() -> &'static str {
     help::OVERVIEW
 }
 
+fn git_askpass_main() -> Option<i32> {
+    if std::env::var("FH_GIT_ASKPASS").ok().as_deref() != Some("1") {
+        return None;
+    }
+    let prompt = std::env::args().nth(1).unwrap_or_default().to_lowercase();
+    let value = if prompt.contains("username") {
+        std::env::var("FH_GIT_ASKPASS_USERNAME").unwrap_or_default()
+    } else {
+        std::env::var("FH_GIT_ASKPASS_TOKEN").unwrap_or_default()
+    };
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "{value}");
+    Some(EXIT_OK)
+}
+
 fn main() {
+    if let Some(code) = git_askpass_main() {
+        std::process::exit(code);
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     let code = run(args);
     std::process::exit(code);

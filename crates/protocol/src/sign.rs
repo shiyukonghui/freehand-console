@@ -263,6 +263,40 @@ mod tests {
     }
 
     #[test]
+    fn workspace_grant_matches_shared_vector() {
+        let unsigned = json!({
+            "grant_id": "wsg_0123456789abcdef01234567",
+            "task_id": "t_abc",
+            "request_id": "r_abc",
+            "conn_id": "conn",
+            "workspace_id": "ws_0123456789abcdef01234567",
+            "repo_id": 3,
+            "repo_name": "demo",
+            "repo_url": "https://example.com/o/r.git",
+            "base_ref": "main",
+            "base_commit": "",
+            "mode": "write",
+            "branch": "wt/task-1/a2",
+            "agent_user_id": 9,
+            "agent_account": "dev01",
+            "protected_paths": [".github/workflows/**"],
+            "credential": {"username": "x-access-token", "token": "secret-token", "expires_at": 2000},
+            "expires_at": 2000
+        });
+        let domain =
+            control_signing_domain("workspace.grant", "m_ws1", 1765000000000, &unsigned).unwrap();
+        let sig = sign_bytes(&seed(), domain.as_bytes()).unwrap();
+        assert_eq!(
+            sig,
+            "7c9af0406a569c9ba8ee020d9b582519a09cd2d9fa272fe04c6ffa16ca08d9a4175068bd5351613769f5523603d07f77a9d590dd246f4b7e770f819f7760380a"
+        );
+        let mut body = unsigned;
+        body["sig"] = json!(sig);
+        let key = signing_public_key_hex(&seed()).unwrap();
+        verify_control_signature("workspace.grant", "m_ws1", 1765000000000, &body, &key).unwrap();
+    }
+
+    #[test]
     fn control_signature_covers_type_mid_ts_and_unsigned_body() {
         let key = signing_public_key_hex(&seed()).unwrap();
         let unsigned = json!({"revision": 7, "security": true});

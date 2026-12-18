@@ -15,4 +15,5 @@ pub mod storage;
 pub mod tasks;
 pub mod transfer;
 pub mod trust;
+pub mod workspace;
 pub mod wss;
