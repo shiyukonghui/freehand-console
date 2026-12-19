@@ -1,6 +1,9 @@
 use crate::backend::{BackendStore, artifact_paths};
 use crate::credentials::CredentialStore;
-use crate::driver::{RunCapture, TaskDriverConfig, TaskModelOverride, TaskSpec};
+use crate::driver::{
+    RunCapture, TASK_MAX_TURNS_DEFAULT, TASK_MAX_TURNS_LIMIT, TaskDriverConfig,
+    TaskModelOverride, TaskSpec,
+};
 use crate::load::{LoadReading, LoadSampler};
 use crate::outbox::{Outbox, ProcessedInbound, RequestFence, body_hash, resent};
 use crate::pool::{ExecutorPool, ScalePolicy};
@@ -1809,6 +1812,17 @@ impl Supervisor {
                 "invalid_task_models",
             )]);
         }
+        if let Some(n) = assign.max_turns {
+            if !(1..=TASK_MAX_TURNS_LIMIT).contains(&n) {
+                return Ok(vec![self.reject_task(
+                    now,
+                    &task_id,
+                    &request_id,
+                    "invalid_max_turns",
+                )]);
+            }
+        }
+        let task_max_turns = assign.max_turns.unwrap_or(TASK_MAX_TURNS_DEFAULT);
         let artifact_root = self.backend.revision_dir(assign.revision).join("artifacts");
         let paths = match artifact_paths(&manifest, &artifact_root) {
             Ok(p) => p,
@@ -2058,6 +2072,7 @@ impl Supervisor {
                             credential: Some(credential),
                             deadline: remaining,
                             model_override,
+                            max_turns: Some(task_max_turns),
                             extra_env,
                         };
                         final_attempt = index as u32;
@@ -2700,7 +2715,7 @@ mod tests {
     use fh_protocol::manifest::{Artifact, Manifest, ModelConfig};
     use fh_protocol::sign::{
         control_signing_domain, sign_bytes, signing_public_key_hex, task_assign_domain,
-        task_assign_domain_with_models,
+        task_assign_domain_full, task_assign_domain_with_models,
     };
     use sha2::{Digest, Sha256};
 
@@ -2981,6 +2996,7 @@ mod tests {
         env: String,
         api_base: Option<String>,
         session_dir: std::path::PathBuf,
+        max_turns: Option<i64>,
     }
 
     struct ScriptExecutor {
@@ -3016,10 +3032,12 @@ mod tests {
                 .unwrap_or_else(|| config.api_key_env.clone());
             let api_base = spec.model_override.as_ref().map(|m| m.api_base.clone());
             let session_dir = spec.session_dir.clone();
+            let max_turns = spec.max_turns;
             self.calls.lock().unwrap().push(RecordedCall {
                 env,
                 api_base,
                 session_dir,
+                max_turns,
             });
             let outcome = self
                 .outcomes
@@ -3064,6 +3082,38 @@ mod tests {
             {"model_id": 13, "provider_id": 2, "api_base": "https://a.example/v1", "model": "m1", "provider": "openai-responses", "api_key_env": "ENV_A"},
             {"model_id": 12, "provider_id": 3, "api_base": "https://b.example/v1", "model": "m2", "provider": "anthropic", "api_key_env": "ENV_B"}
         ])
+    }
+
+    fn assign_frame_with_max_turns(
+        task_seed: &str,
+        task_id: &str,
+        request_id: &str,
+        conn_id: &str,
+        envelope: &str,
+        max_turns: i64,
+    ) -> Frame {
+        let ts = now_ms();
+        let domain = task_assign_domain_full(
+            task_id,
+            "gvx-test",
+            1,
+            conn_id,
+            envelope,
+            "gw-key",
+            ts,
+            30_000,
+            request_id,
+            None,
+            Some(max_turns),
+        )
+        .unwrap();
+        let sig = sign_bytes(task_seed, domain.as_bytes()).unwrap();
+        let body = json!({
+            "task_id": task_id, "request_id": request_id, "backend_id": "gvx-test",
+            "revision": 1, "conn_id": conn_id, "envelope": envelope, "gateway_key": "gw-key",
+            "deadline_ms": 30_000, "ts": ts, "sig": sig, "max_turns": max_turns
+        });
+        Frame::new(FrameKind::TaskAssign, fresh_mid(), ts, None, body)
     }
 
     fn assign_frame_with_models(
@@ -3162,6 +3212,7 @@ mod tests {
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[0].env, "ENV_A");
         assert_eq!(calls[0].api_base.as_deref(), Some("https://a.example/v1"));
+        assert_eq!(calls[0].max_turns, Some(200));
         assert_eq!(calls[1].env, "ENV_B");
         assert_eq!(calls[1].api_base.as_deref(), Some("https://b.example/v1"));
         assert_ne!(calls[0].session_dir, calls[1].session_dir);
@@ -3316,6 +3367,70 @@ mod tests {
         assert_eq!(out[0].body["reason"], "invalid_task_models");
         assert_eq!(sup.pool.capacity("gvx-test", 1).unwrap().busy, 0);
         assert!(sup.tasks.get("t_bad").is_none());
+    }
+
+    #[tokio::test]
+    async fn assign_rejects_invalid_max_turns_before_slot_or_record_mutation() {
+        let (_dir, mut sup, _sched, task_seed) = fixture().await;
+        let envelope = r#"{"v":1,"id":"t_bad_turns","kind":"task"}"#;
+        for (i, invalid) in [0i64, -1, 1_000_001].into_iter().enumerate() {
+            let request_id = format!("req-bad-turns-{i}");
+            let frame = assign_frame_with_max_turns(
+                &task_seed,
+                "t_bad_turns",
+                &request_id,
+                "conn-1",
+                envelope,
+                invalid,
+            );
+            let out = sup.handle_frame(frame, now_ms()).await.unwrap();
+            assert_eq!(out[0].frame_kind(), Some(FrameKind::TaskReject));
+            assert_eq!(out[0].body["reason"], "invalid_max_turns");
+            assert_eq!(sup.pool.capacity("gvx-test", 1).unwrap().busy, 0);
+            assert!(sup.tasks.get("t_bad_turns").is_none());
+            assert!(!sup.fences.is_fenced(&request_id, now_ms()));
+        }
+    }
+
+    #[tokio::test]
+    async fn assign_defaults_max_turns_to_200_and_propagates_explicit_value() {
+        let (executor, calls) =
+            ScriptExecutor::new(vec![ScriptOutcome::Exit(0), ScriptOutcome::Exit(0)]);
+        let (_dir, mut sup, _sched, task_seed) = fixture_with_executor(Some(executor)).await;
+        let now = now_ms();
+        sup.creds.install(
+            "MODEL_KEY",
+            SecretString::new("secret-default-value"),
+            now + 100_000,
+        );
+        let envelope = r#"{"v":1,"id":"t_turns_default","kind":"task"}"#;
+        let frame = assign_frame(&task_seed, "t_turns_default", "req-turns-default", "conn-1", envelope);
+        let out = sup.handle_frame(frame, now).await.unwrap();
+        assert_eq!(out[0].frame_kind(), Some(FrameKind::TaskAccepted));
+        let frames = drain_terminal_frames(&mut sup).await;
+        assert!(frames.iter().any(|f| f.frame_kind() == Some(FrameKind::TaskFinished)));
+        {
+            let calls = calls.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].max_turns, Some(200));
+        }
+
+        let envelope = r#"{"v":1,"id":"t_turns_explicit","kind":"task"}"#;
+        let frame = assign_frame_with_max_turns(
+            &task_seed,
+            "t_turns_explicit",
+            "req-turns-explicit",
+            "conn-1",
+            envelope,
+            7,
+        );
+        let out = sup.handle_frame(frame, now).await.unwrap();
+        assert_eq!(out[0].frame_kind(), Some(FrameKind::TaskAccepted));
+        let frames = drain_terminal_frames(&mut sup).await;
+        assert!(frames.iter().any(|f| f.frame_kind() == Some(FrameKind::TaskFinished)));
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[1].max_turns, Some(7));
     }
 
     #[tokio::test]

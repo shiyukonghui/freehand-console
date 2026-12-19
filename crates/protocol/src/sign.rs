@@ -153,6 +153,51 @@ pub fn task_assign_models_suffix(models: Option<&Value>) -> Result<String, Proto
     }
 }
 
+/// Domain suffix for optional task-level max_turns. Missing/null keeps the
+/// domain unchanged; any integer is bound as \`|max_turns:{n}\` (the runtime
+/// enforces the 1..=1_000_000 range and rejects invalid values with
+/// \`invalid_max_turns\`).
+pub fn task_assign_max_turns_suffix(max_turns: Option<i64>) -> Result<String, ProtocolError> {
+    match max_turns {
+        None => Ok(String::new()),
+        Some(n) => Ok(format!("|max_turns:{n}")),
+    }
+}
+
+/// Full task.assign outer signing domain with optional model candidates and
+/// optional task-level max_turns (models suffix first, then max_turns suffix).
+pub fn task_assign_domain_full(
+    task_id: &str,
+    backend_id: &str,
+    revision: u64,
+    conn_id: &str,
+    envelope_line: &str,
+    gateway_key: &str,
+    ts: i64,
+    deadline_ms: i64,
+    request_id: &str,
+    models: Option<&Value>,
+    max_turns: Option<i64>,
+) -> Result<String, ProtocolError> {
+    let base = task_assign_domain(
+        task_id,
+        backend_id,
+        revision,
+        conn_id,
+        envelope_line,
+        gateway_key,
+        ts,
+        deadline_ms,
+        request_id,
+    );
+    Ok(format!(
+        "{}{}{}",
+        base,
+        task_assign_models_suffix(models)?,
+        task_assign_max_turns_suffix(max_turns)?
+    ))
+}
+
 /// Full task.assign outer signing domain with optional task-level model candidates.
 pub fn task_assign_domain_with_models(
     task_id: &str,
@@ -166,7 +211,7 @@ pub fn task_assign_domain_with_models(
     request_id: &str,
     models: Option<&Value>,
 ) -> Result<String, ProtocolError> {
-    let base = task_assign_domain(
+    task_assign_domain_full(
         task_id,
         backend_id,
         revision,
@@ -176,8 +221,9 @@ pub fn task_assign_domain_with_models(
         ts,
         deadline_ms,
         request_id,
-    );
-    Ok(format!("{}{}", base, task_assign_models_suffix(models)?))
+        models,
+        None,
+    )
 }
 
 pub fn verify_task_assign_signature(body: &Value, task_pub_hex: &str) -> Result<(), ProtocolError> {
@@ -205,7 +251,12 @@ pub fn verify_task_assign_signature(body: &Value, task_pub_hex: &str) -> Result<
         .ok_or_else(fail)?;
     let request_id = text("request_id")?;
     let sig = text("sig")?;
-    let domain = task_assign_domain_with_models(
+    let max_turns = match object.get("max_turns") {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(n)) => Some(n.as_i64().ok_or_else(fail)?),
+        Some(_) => return Err(fail()),
+    };
+    let domain = task_assign_domain_full(
         task_id,
         backend_id,
         revision,
@@ -216,6 +267,7 @@ pub fn verify_task_assign_signature(body: &Value, task_pub_hex: &str) -> Result<
         deadline_ms,
         request_id,
         object.get("models"),
+        max_turns,
     )
     .map_err(|_| fail())?;
     verify_bytes(task_pub_hex, domain.as_bytes(), sig).map_err(|_| fail())
@@ -450,6 +502,87 @@ mod tests {
             "deadline_ms": 5000, "sig": sig, "ts": 42, "models": models
         });
         verify_task_assign_signature(&body, &key).unwrap();
+    }
+
+    #[test]
+    fn task_domain_with_max_turns_matches_shared_cross_language_vector() {
+        let seed = hex::encode([0x11u8; 32]);
+        let key = signing_public_key_hex(&seed).unwrap();
+        let envelope =
+            r#"{"v":1,"kind":"task","id":"t_1","ts":10,"nonce":"n","text":"x","sig":"s"}"#;
+        let models = json!([{
+            "model_id": 13, "provider_id": 2, "api_base": "https://a.example/v1",
+            "model": "m1", "provider": "openai-responses",
+            "api_key_env": "WORLDTODO_PROVIDER_2_API_KEY"
+        }]);
+        let base = "t_1|gvx|3|conn|a5041db7cf5778bf68ab9b7478ced64c07a6cf851d9861c10dd4b04582604fa0|gw|42|5000|req";
+        let models_hash = "a05842c73654f58e52ac4bc346f3b7f38bde7a8da7dfac0583dad55d96ff2d48";
+        assert_eq!(task_assign_max_turns_suffix(None).unwrap(), "");
+        assert_eq!(task_assign_max_turns_suffix(Some(7)).unwrap(), "|max_turns:7");
+        assert_eq!(
+            task_assign_domain_full(
+                "t_1", "gvx", 3, "conn", envelope, "gw", 42, 5000, "req", None, None
+            )
+            .unwrap(),
+            base
+        );
+        assert_eq!(
+            task_assign_domain_full(
+                "t_1",
+                "gvx",
+                3,
+                "conn",
+                envelope,
+                "gw",
+                42,
+                5000,
+                "req",
+                Some(&json!([])),
+                Some(7)
+            )
+            .unwrap(),
+            format!("{base}|max_turns:7")
+        );
+        let domain = task_assign_domain_full(
+            "t_1",
+            "gvx",
+            3,
+            "conn",
+            envelope,
+            "gw",
+            42,
+            5000,
+            "req",
+            Some(&models),
+            Some(7),
+        )
+        .unwrap();
+        assert_eq!(domain, format!("{base}|{models_hash}|max_turns:7"));
+        let sig = sign_bytes(&seed, domain.as_bytes()).unwrap();
+        let body = json!({
+            "task_id": "t_1", "request_id": "req", "backend_id": "gvx", "revision": 3,
+            "conn_id": "conn", "envelope": envelope, "gateway_key": "gw",
+            "deadline_ms": 5000, "sig": sig, "ts": 42, "models": models,
+            "max_turns": 7
+        });
+        verify_task_assign_signature(&body, &key).unwrap();
+        let mut tampered = body.clone();
+        tampered["max_turns"] = json!(8);
+        assert_eq!(
+            verify_task_assign_signature(&tampered, &key)
+                .unwrap_err()
+                .code,
+            RejectCode::BadAssignSignature
+        );
+        let mut dropped = body.clone();
+        dropped.as_object_mut().unwrap().remove("max_turns");
+        assert!(verify_task_assign_signature(&dropped, &key).is_err());
+        let mut non_integer = body.clone();
+        non_integer["max_turns"] = json!("7");
+        assert!(verify_task_assign_signature(&non_integer, &key).is_err());
+        let mut as_null = body;
+        as_null["max_turns"] = Value::Null;
+        assert!(verify_task_assign_signature(&as_null, &key).is_err());
     }
 
     #[test]

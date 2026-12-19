@@ -92,6 +92,7 @@
 - 上式的 `ts` 是 **`body.ts`**（`TaskAssign.ts`），`deadline_ms` 是 `body.deadline_ms`。
 - **模型候选扩展**：当 `body.models` 是非空数组时，在上述 9 段后追加 `"|" + sha256_hex(canonical_json(models))`；`models` 缺失、`null` 或空数组时签名域与 9 段式逐字节一致（注意：`models:null` 能通过签名域计算，但会在随后 `TaskAssign` 反序列化时因类型不符失败，线上应省略字段或传空数组）。
 - 候选元素 `{model_id?, provider_id?, api_base, model, provider, api_key_env}` 的顺序、任一字段（尤其 `api_base`）或增删都被签名覆盖；篡改均回 `bad_assign_signature`。
+- **任务级 max_turns 扩展**：当 `body.max_turns` 为非 null 整数时，在 models 后缀之后再追加 `"|max_turns:" + n`（字段缺省或 null 时与旧签名域逐字节一致）。验签要求该字段若出现必须是整数（浮点/字符串/布尔导致 `bad_assign_signature`）；范围 1..=1,000,000 由运行时在验签后、占槽前校验，非法回 `task.reject invalid_max_turns`。
 
 ### 1.4 入站去重、确认与持久 outbox
 
@@ -313,11 +314,13 @@
   "ts": 1765000000000,
   "models": [
     {"model_id":13,"provider_id":2,"api_base":"https://a/v1","model":"m1","provider":"openai-responses","api_key_env":"ENV_A"}
-  ]
+  ],
+  "max_turns": 200
 }
 ```
 
 - `models` 可省略（默认空数组）；出现时必须是数组，最多 20 项；每项 `api_base/model/provider/api_key_env` 必填，`model_id/provider_id` 省略时默认 0。
+- `max_turns` 可省略或 `null`（缺省按默认 **200** 生效）；出现时必须是整数；运行时在验签后、预留槽位前校验范围 1..=1,000,000，非法（0/负数/超上限）回 `task.reject {reason:"invalid_max_turns"}`（不占槽、不写任务记录）。字段缺省时通讯器以默认 200 覆盖会话 `config.json` 的 `max_turns`（保留其余 params），不沿用 effective/manifest 旧值。
 - 模型候选校验（仅当 `models` 非空时，在预留槽位之前执行）：`provider` 仅允许 `openai-responses` / `openai-chat` / `anthropic`；`api_base` 必须以 `https://` 或 `http://` 开头且不能含空白/控制字符（只做字符串前缀检查，不解析完整 URL）；`api_key_env` 必须非空、首字符为 ASCII 字母或 `_`，其余字符只能是大写字母/数字/`_`；`model` trim 后非空且 `len <= 256` 字节。任一非法 → `task.reject {reason:"invalid_task_models"}`（不占槽、不写任务记录）。
 
 **校验/响应顺序（严格按代码顺序）：**
@@ -334,10 +337,11 @@
 8. 解析 `envelope` 为 JSON 并取 `.id` 字符串；解析失败或 `envelope.id != task_id` → `task.reject ... task_id_mismatch`。（console 不验内层信封签名，也不限制内层其它字段。）
 9. 读取并重新验签 `revisions/<revision>/manifest.json`（`installed_manifest`）；失败 → `task.reject ... backend_not_active`。
 10. `models` 非空且未通过 §3.1 候选校验 → `task.reject ... invalid_task_models`。
-11. 用已安装清单构造制品路径，并必须找到 `role` 为 `rungvx`、`image`、`workload` 的制品；路径错误或缺少任一角色 → `task.reject ... revision_mismatch`。
-12. 在本地槽池 `reserve(backend_id, revision)` 原子挑选一个 `backend_id`、`revision` 相同且 state == `ready` 的槽位并置为 `busy`、写 `task_id`；无可用槽 → `task.reject ... no_capacity`。
-13. 创建 `TaskRecord{state:"accepted", slot_id, session_dir: sessions/<hash(task_id)>/<hash(request_id)>}` 持久化；应答 `task.accepted {task_id, request_id, sandbox: slot_id}`。
-14. 凭据检查（见 §3.2）：必返回 `task.accepted`；若不可执行，同一响应批次紧跟本地失败 `task.finished` + `capacity.update`（槽位释放、记录 finished、request_id 入 fence、task.finished 入 outbox）。
+11. `max_turns` 存在（非 null）但不在 1..=1,000,000 → `task.reject ... invalid_max_turns`（不占槽、不写任务记录）。
+12. 用已安装清单构造制品路径，并必须找到 `role` 为 `rungvx`、`image`、`workload` 的制品；路径错误或缺少任一角色 → `task.reject ... revision_mismatch`。
+13. 在本地槽池 `reserve(backend_id, revision)` 原子挑选一个 `backend_id`、`revision` 相同且 state == `ready` 的槽位并置为 `busy`、写 `task_id`；无可用槽 → `task.reject ... no_capacity`。
+14. 创建 `TaskRecord{state:"accepted", slot_id, session_dir: sessions/<hash(task_id)>/<hash(request_id)>}` 持久化；应答 `task.accepted {task_id, request_id, sandbox: slot_id}`。
+15. 凭据检查（见 §3.2）：必返回 `task.accepted`；若不可执行，同一响应批次紧跟本地失败 `task.finished` + `capacity.update`（槽位释放、记录 finished、request_id 入 fence、task.finished 入 outbox）。
 
 **`task.accepted.sandbox`** 的值是逻辑槽位名（如 `slot-1`），不是容器 ID。
 
@@ -366,7 +370,7 @@ rungvx run -image <revision>/artifacts/images/<image-name>
   - 有凭据的候选按原顺序执行；候选下标 `index`（包含被跳过项的下标）用于会话子目录 `session_dir/attempt-<index>`。
   - 如果**没有任何可运行候选**（全部跳过）：走本地失败，直接返回 `task.accepted` + `task.finished {exit_code:-1, terminal_line:null, meta:null, result_head:"", elapsed_ms:0, artifacts:collect(session_dir)}` + `capacity.update`；记录 detail 为 `credential unavailable or expired`。此时不写 `model_attempts`。
 - `models` 为空：使用清单 `manifest.model` 构造唯一的默认候选（摘要里 `model_id=0, provider_id=0`，使用 `manifest.model.api_key_env`）；无有效凭据时同样走上述本地失败（不启动进程）。
-- 每个实际尝试：`TaskSpec` 带 `model_override`（覆盖会话 `config.json` 的 `api_base/model/provider/api_key_env` 四字段，保留模板其它字段与 params 合成出的顶层参数；摘要见下）及本次凭据；会话目录为 `attempt-<index>`；`deadline` 为剩余总时限。
+- 每个实际尝试：`TaskSpec` 带 `model_override`（覆盖会话 `config.json` 的 `api_base/model/provider/api_key_env` 四字段，保留模板其它字段与 params 合成出的顶层参数；摘要见下）、`max_turns`（取 `assign.max_turns`，缺省 200；覆盖会话 `config.json` 的 `max_turns`，其余 params 保留；同任务重试/降级候选使用同一值）及本次凭据；会话目录为 `attempt-<index>`；`deadline` 为剩余总时限。
 - **总截止时间**：从后台执行任务启动时刻起算 `deadline_ms`（`deadline_ms.max(1)` 毫秒，作为整任务总时限，切换候选不重置）。每个尝试剩余时间为总截止减去已耗时；剩余为 0 时不再启动后续候选。
 - 尝试结果判定（`RunCapture`）：
   - 子进程退出码为 0、未超时、未被取消且尚未收到取消请求：`status="succeeded"`，停止后续候选，整个任务采用该结果；
@@ -490,7 +494,7 @@ rungvx run -image <revision>/artifacts/images/<image-name>
 
 ### 3.5.1 任务进度流（`task.progress` / `task.finished.progress`）
 
-- 通讯器在任务运行中每 2 s 轮询宿主机可见的 session 目录（`.state/meta.json`、`log/journal.jsonl`、`log/harness.log`、`transcript.json`），生成有界、自包含的快照：`{v:1, kind:"snapshot", task_id, attempt, status, model, provider, updated_at, turn, counters:{model_calls, tool_calls, bash_calls, input_tokens, cached_tokens, output_tokens, cost_usd, cost_known, elapsed_s, finish_summary}, result:"", events[:10], activity[:10], harness_log[:10]}`。运行快照 ≤32 KiB；发送前经通讯器凭据精确脱敏，不包含 session 绝对路径或白名单外 meta 字段。
+- 通讯器在任务运行中每 2 s 轮询宿主机可见的 session 目录（`.state/meta.json`、`log/journal.jsonl`、`log/harness.log`、`transcript.json`），生成有界、自包含的快照：`{v:1, kind:"snapshot", task_id, attempt, status, model, provider, updated_at, turn, counters:{model_calls, tool_calls, bash_calls, input_tokens, cached_tokens, output_tokens, cost_usd, cost_known, max_turns, turns_remaining, elapsed_s, finish_summary}, result:"", events[:10], activity[:10], harness_log[:10]}`。运行快照 ≤32 KiB；发送前经通讯器凭据精确脱敏，不包含 session 绝对路径或白名单外 meta 字段。`max_turns`/`turns_remaining` 来自 workload meta，缺失时输出 `null`（兼容旧快照）；`cost_usd`/`cost_known` 保留供遥测，但不再展示给模型或管理端。
 - `task.progress` 为节点级批次帧：`{items:[{task_id, request_id, seq, attempt, kind:"snapshot", ts, turn?, snapshot}]}`，每任务 `seq` 单调递增（跨 attempt 共享）；单批 ≤64 项、目标 ≤512 KiB、硬上限仍为帧 1 MiB。调度器逐项校验归属（task 属于该连接节点、`request_id` 匹配、任务状态 `assigned/running`）与大小后，按 `seq` 更大才 UPSERT 到 `scheduler_task_progress`（每任务最新一行）；非法项仅记日志/忽略，不断连；无应答帧。
 - 进度帧为 best-effort：不进 outbox、不重发；断线/丢帧后由下一帧自包含快照或终态快照恢复。任务终态时通讯器生成 `kind:"final"` 快照（同一结构，`result` 为截断后的 `log/result.md` ≤30000 字符，`events[:30]`/`activity[:20]`/`harness_log[:20]`，带 `seq`，≤128 KiB），放入 `task.finished.progress` 随 outbox 可靠重发。取消路径不生成终态快照；进度表保留最后一条运行快照。
 - 调度器处理 `task.finished` 时先把可选 `progress` 写入进度表，再从入库 `result` JSON 中剔除该字段（避免任务记录列表膨胀）。`worldTodo` 通过需登录鉴权的 `GET /api/v1/org/agent-users/{id}/task-records/{task_id}/progress` 返回 `{task_id, seq, progress}`；列表接口每行仅增加 `progress_seq`。

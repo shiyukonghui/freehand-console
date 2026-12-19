@@ -18,6 +18,9 @@ pub struct TaskDriverConfig {
     pub host_ca_certs: bool,
 }
 
+pub const TASK_MAX_TURNS_DEFAULT: i64 = 200;
+pub const TASK_MAX_TURNS_LIMIT: i64 = 1_000_000;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TaskModelOverride {
     pub api_base: String,
@@ -34,6 +37,8 @@ pub struct TaskSpec {
     pub credential: Option<SecretString>,
     pub deadline: Duration,
     pub model_override: Option<TaskModelOverride>,
+    /// Task-level model turn budget; overrides effective/config.json max_turns.
+    pub max_turns: Option<i64>,
     /// Additional non-model env credentials injected for this task (e.g. WORLDTODO_API_TOKEN).
     pub extra_env: Vec<(String, SecretString)>,
 }
@@ -181,8 +186,12 @@ pub async fn run_task(
             fs::copy(&from, &to).map_err(|e| format!("seed {name}: {e}"))?;
         }
     }
-    if let Some(model) = &spec.model_override {
-        apply_model_override_to_config(&spec.session_dir.join("config.json"), model)?;
+    if spec.model_override.is_some() || spec.max_turns.is_some() {
+        apply_task_overrides_to_config(
+            &spec.session_dir.join("config.json"),
+            spec.model_override.as_ref(),
+            spec.max_turns,
+        )?;
     }
     let host_state = spec.session_dir.join(".state");
     fs::create_dir_all(&host_state).map_err(|e| format!("create task state dir: {e}"))?;
@@ -285,6 +294,25 @@ pub fn apply_model_override_to_config(
     config_path: &Path,
     model: &TaskModelOverride,
 ) -> Result<(), String> {
+    apply_task_overrides_to_config(config_path, Some(model), None)
+}
+
+/// Apply task-level overrides (model candidate fields and/or max_turns) to the
+/// seeded session config.json while preserving other effective params. When
+/// \`max_turns\` is None the effective/manifest value is left untouched.
+pub fn apply_task_overrides_to_config(
+    config_path: &Path,
+    model: Option<&TaskModelOverride>,
+    max_turns: Option<i64>,
+) -> Result<(), String> {
+    if model.is_none() && max_turns.is_none() {
+        return Ok(());
+    }
+    if let Some(n) = max_turns {
+        if !(1..=TASK_MAX_TURNS_LIMIT).contains(&n) {
+            return Err("max_turns must be an integer between 1 and 1000000".to_owned());
+        }
+    }
     let mut config = if config_path.exists() {
         let bytes = fs::read(config_path).map_err(|e| format!("read session config.json: {e}"))?;
         serde_json::from_slice::<serde_json::Value>(&bytes)
@@ -295,22 +323,27 @@ pub fn apply_model_override_to_config(
     let object = config
         .as_object_mut()
         .ok_or_else(|| "session config.json must be a JSON object".to_owned())?;
-    object.insert(
-        "api_base".into(),
-        serde_json::Value::String(model.api_base.clone()),
-    );
-    object.insert(
-        "model".into(),
-        serde_json::Value::String(model.model.clone()),
-    );
-    object.insert(
-        "provider".into(),
-        serde_json::Value::String(model.provider.clone()),
-    );
-    object.insert(
-        "api_key_env".into(),
-        serde_json::Value::String(model.api_key_env.clone()),
-    );
+    if let Some(model) = model {
+        object.insert(
+            "api_base".into(),
+            serde_json::Value::String(model.api_base.clone()),
+        );
+        object.insert(
+            "model".into(),
+            serde_json::Value::String(model.model.clone()),
+        );
+        object.insert(
+            "provider".into(),
+            serde_json::Value::String(model.provider.clone()),
+        );
+        object.insert(
+            "api_key_env".into(),
+            serde_json::Value::String(model.api_key_env.clone()),
+        );
+    }
+    if let Some(n) = max_turns {
+        object.insert("max_turns".into(), serde_json::json!(n));
+    }
     crate::storage::atomic_write_json(config_path, &config)
 }
 
@@ -368,6 +401,7 @@ mod tests {
             credential: Some(SecretString::new("secret-value")),
             deadline: Duration::from_secs(30),
             model_override: None,
+            max_turns: None,
             extra_env: Vec::new(),
         }
     }
@@ -443,5 +477,54 @@ mod tests {
         assert_eq!(value["reasoning_effort"], "high");
         assert_eq!(value["max_turns"], 7);
         assert!(!fs::read_to_string(&path).unwrap().contains("secret-value"));
+    }
+
+    #[test]
+    fn task_max_turns_override_rewrites_config_and_preserves_other_params() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        fs::write(
+            &path,
+            r#"{"api_base":"https://manifest.example/v1","model":"manifest-model","provider":"openai-responses","api_key_env":"MANIFEST_KEY","reasoning_effort":"high","max_turns":3}"#,
+        )
+        .unwrap();
+        apply_task_overrides_to_config(&path, None, Some(7)).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(value["max_turns"], 7);
+        assert_eq!(value["reasoning_effort"], "high");
+        assert_eq!(value["model"], "manifest-model");
+        assert_eq!(value["api_base"], "https://manifest.example/v1");
+
+        // Subsequent attempt (retry/fallback) applies the same budget again.
+        apply_task_overrides_to_config(&path, None, Some(7)).unwrap();
+        let again: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(again["max_turns"], 7);
+
+        // None keeps the effective config value (and does not clear it).
+        apply_task_overrides_to_config(&path, None, None).unwrap();
+        let kept: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(kept["max_turns"], 7);
+
+        // Combined candidate + max_turns override.
+        let model = TaskModelOverride {
+            api_base: "https://candidate.example/v1".into(),
+            model: "candidate".into(),
+            provider: "anthropic".into(),
+            api_key_env: "CANDIDATE_KEY".into(),
+        };
+        apply_task_overrides_to_config(&path, Some(&model), Some(200)).unwrap();
+        let combined: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(combined["max_turns"], 200);
+        assert_eq!(combined["api_base"], "https://candidate.example/v1");
+        assert_eq!(combined["api_key_env"], "CANDIDATE_KEY");
+        assert_eq!(combined["reasoning_effort"], "high");
+
+        // Out-of-range values are rejected without touching the file.
+        assert!(apply_task_overrides_to_config(&path, None, Some(0)).is_err());
+        assert!(apply_task_overrides_to_config(&path, None, Some(1_000_001)).is_err());
+        let unchanged: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(unchanged["max_turns"], 200);
     }
 }

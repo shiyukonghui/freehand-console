@@ -55,6 +55,13 @@ fn meta_number(meta: &Map<String, Value>, key: &str) -> Value {
     }
 }
 
+fn meta_number_or_null(meta: &Map<String, Value>, key: &str) -> Value {
+    match meta.get(key) {
+        Some(Value::Number(number)) => Value::Number(number.clone()),
+        _ => Value::Null,
+    }
+}
+
 fn meta_text(meta: &Map<String, Value>, key: &str) -> String {
     match meta.get(key) {
         Some(Value::String(s)) => s.clone(),
@@ -418,6 +425,8 @@ pub fn build_snapshot(
         "output_tokens": meta_number(&meta, "output_tokens"),
         "cost_usd": meta_number(&meta, "cost_usd"),
         "cost_known": meta_bool(&meta, "cost_known"),
+        "max_turns": meta_number_or_null(&meta, "max_turns"),
+        "turns_remaining": meta_number_or_null(&meta, "turns_remaining"),
         "elapsed_s": meta_number(&meta, "elapsed_s"),
         "finish_summary": meta_text(&meta, "finish_summary"),
     });
@@ -629,7 +638,7 @@ mod tests {
         fs::create_dir_all(root.join("log")).unwrap();
         fs::write(
             root.join(".state/meta.json"),
-            r#"{"status":"running","turn":3,"model_calls":2,"tool_calls":4,"bash_calls":1,"input_tokens":123,"cached_tokens":10,"output_tokens":45,"cost_usd":0.5,"cost_known":true,"elapsed_s":12.5,"finish_summary":"","hidden_meta":"must-not-leak"}"#,
+            r#"{"status":"running","turn":3,"max_turns":5,"turns_remaining":2,"model_calls":2,"tool_calls":4,"bash_calls":1,"input_tokens":123,"cached_tokens":10,"output_tokens":45,"cost_usd":0.5,"cost_known":true,"elapsed_s":12.5,"finish_summary":"","hidden_meta":"must-not-leak"}"#,
         )
         .unwrap();
         fs::write(
@@ -659,6 +668,8 @@ mod tests {
         assert_eq!(snapshot["counters"]["model_calls"], 2);
         assert_eq!(snapshot["counters"]["input_tokens"], 123);
         assert_eq!(snapshot["counters"]["cost_known"], true);
+        assert_eq!(snapshot["counters"]["max_turns"], 5);
+        assert_eq!(snapshot["counters"]["turns_remaining"], 2);
         assert_eq!(snapshot["result"], "");
         assert_eq!(snapshot["events"].as_array().unwrap().len(), 3);
         assert_eq!(snapshot["events"][1]["kind"], "tool_call");
@@ -757,6 +768,8 @@ mod tests {
         assert_eq!(snapshot["attempt"], 1);
         assert_eq!(snapshot["turn"], 2);
         assert_eq!(snapshot["counters"]["model_calls"], 2);
+        assert_eq!(snapshot["counters"]["max_turns"], Value::Null);
+        assert_eq!(snapshot["counters"]["turns_remaining"], Value::Null);
         assert_eq!(snapshot["result"], "# done\n\nsummary\n");
         assert_eq!(snapshot["status"], "done");
     }

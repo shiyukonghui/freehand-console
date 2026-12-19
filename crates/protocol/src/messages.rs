@@ -439,6 +439,8 @@ pub struct TaskAssign {
     pub ts: i64,
     #[serde(default)]
     pub models: Vec<TaskModelCandidate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_turns: Option<i64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -657,19 +659,29 @@ mod tests {
         });
         let parsed: TaskAssign = serde_json::from_value(legacy.clone()).unwrap();
         assert!(parsed.models.is_empty());
+        assert_eq!(parsed.max_turns, None);
+        let legacy_encoded = serde_json::to_value(&parsed).unwrap();
+        assert!(!legacy_encoded.as_object().unwrap().contains_key("max_turns"));
 
-        let mut with_models = legacy;
+        let mut with_models = legacy.clone();
         with_models["models"] = serde_json::json!([
             {"model_id": 13, "provider_id": 2, "api_base": "https://a/v1", "model": "m1", "provider": "openai-responses", "api_key_env": "K1"},
             {"model_id": 12, "provider_id": 3, "api_base": "https://b/v1", "model": "m2", "provider": "anthropic", "api_key_env": "K2"}
         ]);
-        let parsed: TaskAssign = serde_json::from_value(with_models).unwrap();
+        with_models["max_turns"] = serde_json::json!(200);
+        let parsed: TaskAssign = serde_json::from_value(with_models.clone()).unwrap();
         assert_eq!(parsed.models.len(), 2);
         assert_eq!(parsed.models[0].api_base, "https://a/v1");
         assert_eq!(parsed.models[1].model_id, 12);
+        assert_eq!(parsed.max_turns, Some(200));
         let encoded = serde_json::to_value(&parsed).unwrap();
         let again: TaskAssign = serde_json::from_value(encoded).unwrap();
         assert_eq!(again, parsed);
+        for bad in [serde_json::json!("7"), serde_json::json!(7.5), serde_json::json!(true)] {
+            let mut invalid = with_models.clone();
+            invalid["max_turns"] = bad.clone();
+            assert!(serde_json::from_value::<TaskAssign>(invalid).is_err());
+        }
     }
 
     #[test]
