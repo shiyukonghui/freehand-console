@@ -1,0 +1,12 @@
+{
+  "runtime_dir": "runtime/communicator",
+  "scheduler_url": "wss://scheduler.example:18443/scheduler/ws",
+  "node_id": "n_0123456789abcdef01234567",
+  "apikey_file": "secrets/conn_apikey.txt",
+  "apikey": "",
+  "tls_root_ca_file": "secrets/worldtodo-ca.der",
+  "expected": {
+    "scheduler_fp": "0123456789abcdef",
+    "task_fp": "fedcba9876543210"
+  }
+}

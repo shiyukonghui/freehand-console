@@ -18,12 +18,30 @@ pub struct TrustPreview {
 /// frame and this function does not persist pins; the caller must explicitly
 /// confirm and call commit_trust.
 pub async fn probe_trust(paths: &RuntimePaths, now_ms: i64) -> Result<TrustPreview, String> {
+    probe_trust_with_root(paths, now_ms, None).await
+}
+
+/// One-shot handshake with the normal verified trust store plus one optional
+/// DER root certificate. The extra root only adds a trust anchor; certificate
+/// chain and hostname verification stay enabled.
+pub async fn probe_trust_with_root(
+    paths: &RuntimePaths,
+    now_ms: i64,
+    extra_root_der: Option<&[u8]>,
+) -> Result<TrustPreview, String> {
     let connection = load_connection(paths)?.ok_or_else(|| {
         "scheduler is not configured; run `fh-console config set` first".to_owned()
     })?;
     let api_key = read_api_key(paths)?;
     let node_id = load_or_create_node_id(paths)?;
-    let handshake = wss::handshake(&connection.scheduler_url, &api_key, &node_id, now_ms).await?;
+    let handshake = wss::handshake_with_root(
+        &connection.scheduler_url,
+        &api_key,
+        &node_id,
+        now_ms,
+        extra_root_der,
+    )
+    .await?;
     let mut socket = handshake.connection;
     let ack = handshake.ack;
     if let Some(existing) = &connection.trusted {

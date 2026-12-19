@@ -1,12 +1,18 @@
+mod config;
 mod help;
 
-use fh_node::bootstrap::{commit_trust, probe_trust};
-use fh_node::runtime;
+use config::{
+    ConsoleConfig, ExpectedFingerprints, load_root_certificate_der, normalize_fingerprint_arg,
+};
+use fh_node::bootstrap::{TrustPreview, commit_trust, probe_trust_with_root};
+use fh_node::runtime::{self, NodeOptions};
 use fh_node::snapshot::{STATUS_MAX_AGE_MS, SnapshotHealth, read_snapshot, snapshot_health};
-use fh_node::storage::{NodeLock, RuntimePaths, default_runtime_dir};
-use fh_node::trust::{load_connection, read_api_key, save_connection};
+use fh_node::storage::{NodeLock, RuntimePaths, atomic_write_json, default_runtime_dir};
+use fh_node::trust::{load_connection, load_or_create_node_id, read_api_key, save_connection};
+use serde::Serialize;
 use serde_json::json;
 use std::io::{IsTerminal, Read, Write};
+use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const EXIT_OK: i32 = 0;
@@ -63,9 +69,10 @@ fn run(args: Vec<String>) -> i32 {
         "help" | "--help" | "-h" => help_command(&args[1..]),
         "config" => config_command(&paths, &args[1..]),
         "trust" => {
-            if args.len() != 1 {
-                return usage_error("trust takes no arguments");
-            }
+            let trust_args = match parse_trust_args(&args[1..]) {
+                Ok(value) => value,
+                Err(message) => return usage_error(&message),
+            };
             let rt = match tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -73,11 +80,15 @@ fn run(args: Vec<String>) -> i32 {
                 Ok(rt) => rt,
                 Err(error) => return fail(EXIT_RUNTIME, &format!("build runtime: {error}")),
             };
-            rt.block_on(trust_command(paths))
+            rt.block_on(trust_command(paths, trust_args))
         }
         "run" => {
-            if args.len() != 1 {
-                return usage_error("run takes no arguments");
+            let run_args = match parse_run_args(&args[1..]) {
+                Ok(value) => value,
+                Err(message) => return usage_error(&message),
+            };
+            if run_args.config.is_some() && run_args.tls_root_der.is_some() {
+                return usage_error("--config and --tls-root-der cannot be used together");
             }
             let rt = match tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
@@ -86,17 +97,25 @@ fn run(args: Vec<String>) -> i32 {
                 Ok(rt) => rt,
                 Err(error) => return fail(EXIT_RUNTIME, &format!("build runtime: {error}")),
             };
-            match rt.block_on(runtime::run_node(paths)) {
-                Ok(()) => EXIT_OK,
-                Err(error) => {
-                    eprintln!("node stopped: {error}");
-                    if error.contains("configured")
-                        || error.contains("pinned")
-                        || error.contains("trust")
-                    {
-                        EXIT_NOT_READY
-                    } else {
-                        EXIT_RUNTIME
+            match run_args.config {
+                Some(config_path) => rt.block_on(config_run_command(Path::new(&config_path))),
+                None => {
+                    let options = match run_args.tls_root_der {
+                        Some(path) => match load_root_certificate_der(Path::new(&path)) {
+                            Ok(der) => NodeOptions {
+                                extra_root_der: Some(der),
+                                executor: None,
+                            },
+                            Err(error) => return fail(EXIT_NOT_READY, &error),
+                        },
+                        None => NodeOptions::default(),
+                    };
+                    match rt.block_on(runtime::run_node_with_options(paths, options)) {
+                        Ok(()) => EXIT_OK,
+                        Err(error) => {
+                            eprintln!("node stopped: {error}");
+                            node_error_exit(&error)
+                        }
                     }
                 }
             }
@@ -372,21 +391,169 @@ impl Drop for EchoGuard {
     }
 }
 
-async fn trust_command(paths: RuntimePaths) -> i32 {
-    if !std::io::stdin().is_terminal() {
+struct TrustArgs {
+    scheduler_fp: Option<String>,
+    task_fp: Option<String>,
+    tls_root_der: Option<String>,
+}
+
+fn parse_trust_args(args: &[String]) -> Result<TrustArgs, String> {
+    let mut scheduler_fp: Option<String> = None;
+    let mut task_fp: Option<String> = None;
+    let mut tls_root_der: Option<String> = None;
+    let mut index = 0;
+    while index < args.len() {
+        let flag = args[index].as_str();
+        let slot = match flag {
+            "--scheduler-fp" => &mut scheduler_fp,
+            "--task-fp" => &mut task_fp,
+            "--tls-root-der" => &mut tls_root_der,
+            other => return Err(format!("unexpected trust argument: {other}")),
+        };
+        index += 1;
+        if index >= args.len() {
+            return Err(format!("{flag} needs a value"));
+        }
+        if slot.is_some() {
+            return Err(format!("{flag} was provided more than once"));
+        }
+        *slot = Some(args[index].clone());
+        index += 1;
+    }
+    match (scheduler_fp.is_some(), task_fp.is_some()) {
+        (true, true) => {
+            let raw_scheduler = scheduler_fp.unwrap_or_default();
+            let raw_task = task_fp.unwrap_or_default();
+            scheduler_fp = Some(normalize_fingerprint_arg(&raw_scheduler, "--scheduler-fp")?);
+            task_fp = Some(normalize_fingerprint_arg(&raw_task, "--task-fp")?);
+        }
+        (false, false) => {}
+        _ => return Err("--scheduler-fp and --task-fp must be provided together".to_owned()),
+    }
+    Ok(TrustArgs {
+        scheduler_fp,
+        task_fp,
+        tls_root_der,
+    })
+}
+
+struct RunArgs {
+    config: Option<String>,
+    tls_root_der: Option<String>,
+}
+
+fn parse_run_args(args: &[String]) -> Result<RunArgs, String> {
+    let mut config = None;
+    let mut tls_root_der = None;
+    let mut index = 0;
+    while index < args.len() {
+        let flag = args[index].as_str();
+        let slot = match flag {
+            "--config" => &mut config,
+            "--tls-root-der" => &mut tls_root_der,
+            other => return Err(format!("unexpected run argument: {other}")),
+        };
+        index += 1;
+        if index >= args.len() {
+            return Err(format!("{flag} needs a value"));
+        }
+        if slot.is_some() {
+            return Err(format!("{flag} was provided more than once"));
+        }
+        *slot = Some(args[index].clone());
+        index += 1;
+    }
+    Ok(RunArgs {
+        config,
+        tls_root_der,
+    })
+}
+
+fn node_error_exit(error: &str) -> i32 {
+    if error.contains("configured") || error.contains("pinned") || error.contains("trust") {
+        EXIT_NOT_READY
+    } else {
+        EXIT_RUNTIME
+    }
+}
+
+fn verify_and_commit_trust(
+    paths: &RuntimePaths,
+    preview: &TrustPreview,
+    expected: Option<&ExpectedFingerprints>,
+    now_ms: i64,
+) -> Result<(String, String, bool), String> {
+    if let Some(expected) = expected {
+        if preview.scheduler_fp != expected.scheduler_fp {
+            return Err(format!(
+                "scheduler fingerprint mismatch: expected {}, scheduler reported {}; nothing was pinned",
+                expected.scheduler_fp, preview.scheduler_fp
+            ));
+        }
+        if preview.task_fp != expected.task_fp {
+            return Err(format!(
+                "task fingerprint mismatch: expected {}, scheduler reported {}; nothing was pinned",
+                expected.task_fp, preview.task_fp
+            ));
+        }
+    } else if preview.connection.trusted.is_none() {
+        return Err(
+            "scheduler keys are not pinned and no expected fingerprints were provided; nothing was pinned"
+                .to_owned(),
+        );
+    }
+    if preview.connection.trusted.is_some() {
+        return Ok((preview.scheduler_fp.clone(), preview.task_fp.clone(), true));
+    }
+    let trusted = commit_trust(paths, preview, now_ms)?;
+    Ok((trusted.scheduler_fp, trusted.task_fp, false))
+}
+
+async fn trust_command(paths: RuntimePaths, args: TrustArgs) -> i32 {
+    let non_interactive = args.scheduler_fp.is_some();
+    if !non_interactive && !std::io::stdin().is_terminal() {
         return fail(
             EXIT_USAGE,
-            "trust requires an interactive terminal for manual fingerprint confirmation",
+            "trust requires an interactive terminal for manual fingerprint confirmation (or pass --scheduler-fp and --task-fp)",
         );
     }
     let _lock = match NodeLock::acquire(&paths) {
         Ok(lock) => lock,
         Err(error) => return fail(EXIT_RUNTIME, &error),
     };
-    let preview = match probe_trust(&paths, now_ms()).await {
+    let extra_root_der = match args.tls_root_der.as_deref() {
+        Some(path) => match load_root_certificate_der(Path::new(path)) {
+            Ok(der) => Some(der),
+            Err(error) => return fail(EXIT_NOT_READY, &error),
+        },
+        None => None,
+    };
+    let preview = match probe_trust_with_root(&paths, now_ms(), extra_root_der.as_deref()).await {
         Ok(preview) => preview,
         Err(error) => return fail(EXIT_NOT_READY, &error),
     };
+    if non_interactive {
+        let expected = match (args.scheduler_fp.as_deref(), args.task_fp.as_deref()) {
+            (Some(scheduler_fp), Some(task_fp)) => ExpectedFingerprints {
+                scheduler_fp: scheduler_fp.to_owned(),
+                task_fp: task_fp.to_owned(),
+            },
+            _ => return usage_error("--scheduler-fp and --task-fp must be provided together"),
+        };
+        return match verify_and_commit_trust(&paths, &preview, Some(&expected), now_ms()) {
+            Ok((scheduler_fp, task_fp, true)) => {
+                println!(
+                    "already pinned scheduler {scheduler_fp} and task {task_fp}; fingerprints match"
+                );
+                EXIT_OK
+            }
+            Ok((scheduler_fp, task_fp, false)) => {
+                println!("pinned scheduler {scheduler_fp} and task {task_fp}");
+                EXIT_OK
+            }
+            Err(error) => fail(EXIT_NOT_READY, &error),
+        };
+    }
     println!("Scheduler key fingerprint: {}", preview.scheduler_fp);
     println!("Task key fingerprint:      {}", preview.task_fp);
     println!("Compare both values with the scheduler deployment before confirming.");
@@ -424,6 +591,106 @@ async fn trust_command(paths: RuntimePaths) -> i32 {
             EXIT_OK
         }
         Err(error) => fail(EXIT_NOT_READY, &error),
+    }
+}
+
+#[derive(Serialize)]
+struct NodeFile {
+    node_id: String,
+}
+
+fn prepare_node_id(paths: &RuntimePaths, configured: Option<&str>) -> Result<(), String> {
+    match configured {
+        Some(node_id) => {
+            if paths.node_file().exists() {
+                let existing = load_or_create_node_id(paths)?;
+                if existing != node_id {
+                    return Err(format!(
+                        "runtime {} is already bound to node_id {} but config requests {}; clear the runtime directory or use the matching node_id",
+                        paths.root().display(),
+                        existing,
+                        node_id
+                    ));
+                }
+                Ok(())
+            } else {
+                atomic_write_json(
+                    &paths.node_file(),
+                    &NodeFile {
+                        node_id: node_id.to_owned(),
+                    },
+                )
+            }
+        }
+        None => {
+            let _ = load_or_create_node_id(paths)?;
+            Ok(())
+        }
+    }
+}
+
+async fn config_run_command(config_path: &Path) -> i32 {
+    let config = match ConsoleConfig::load(config_path) {
+        Ok(config) => config,
+        Err(error) => return fail(EXIT_NOT_READY, &error),
+    };
+    let paths = RuntimePaths::new(config.runtime_dir.clone());
+    let api_key = match config.load_api_key() {
+        Ok(key) => key,
+        Err(error) => return fail(EXIT_NOT_READY, &error),
+    };
+    let tls_root_der = match config.load_tls_root_der() {
+        Ok(root) => root,
+        Err(error) => return fail(EXIT_NOT_READY, &error),
+    };
+    let lock = match NodeLock::acquire(&paths) {
+        Ok(lock) => lock,
+        Err(error) => return fail(EXIT_RUNTIME, &error),
+    };
+    let previous = match load_connection(&paths) {
+        Ok(previous) => previous,
+        Err(error) => return fail(EXIT_NOT_READY, &error),
+    };
+    let retains_pin = previous.as_ref().is_some_and(|connection| {
+        connection.scheduler_url == config.scheduler_url && connection.trusted.is_some()
+    });
+    if !retains_pin && config.expected.is_none() {
+        return fail(
+            EXIT_NOT_READY,
+            "scheduler keys are not pinned for this scheduler_url and config has no expected fingerprints; set expected.scheduler_fp and expected.task_fp",
+        );
+    }
+    if let Err(error) = prepare_node_id(&paths, config.node_id.as_deref()) {
+        return fail(EXIT_NOT_READY, &error);
+    }
+    if let Err(error) = save_connection(&paths, &config.scheduler_url, api_key.expose(), now_ms()) {
+        return fail(EXIT_NOT_READY, &error);
+    }
+    drop(api_key);
+    let preview = match probe_trust_with_root(&paths, now_ms(), tls_root_der.as_deref()).await {
+        Ok(preview) => preview,
+        Err(error) => return fail(EXIT_NOT_READY, &error),
+    };
+    if let Err(error) =
+        verify_and_commit_trust(&paths, &preview, config.expected.as_ref(), now_ms())
+    {
+        return fail(EXIT_NOT_READY, &error);
+    }
+    eprintln!(
+        "fh-console: bootstrap complete for {} (runtime {})",
+        config.scheduler_url,
+        paths.root().display()
+    );
+    let options = NodeOptions {
+        extra_root_der: tls_root_der,
+        executor: None,
+    };
+    match runtime::run_node_with_options_locked(paths, options, lock).await {
+        Ok(()) => EXIT_OK,
+        Err(error) => {
+            eprintln!("node stopped: {error}");
+            node_error_exit(&error)
+        }
     }
 }
 
@@ -588,6 +855,99 @@ fn print_plans_text(s: &fh_node::snapshot::StatusSnapshot) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fh_protocol::messages::HelloAck;
+    use fh_protocol::sign::{fingerprint, signing_public_key_hex};
+
+    fn test_ack() -> HelloAck {
+        HelloAck {
+            session_id: "s".into(),
+            conn_id: "c".into(),
+            scheduler_pub: signing_public_key_hex(&"11".repeat(32)).unwrap(),
+            task_pub: signing_public_key_hex(&"22".repeat(32)).unwrap(),
+            model: serde_json::Value::Null,
+            backend_policy: serde_json::Value::Null,
+            server_ts: 1,
+        }
+    }
+
+    #[test]
+    fn trust_and_run_argument_parsing() {
+        let parsed = parse_trust_args(&[
+            "--scheduler-fp".into(),
+            "0123456789ABCDEF".into(),
+            "--task-fp".into(),
+            "fedcba9876543210".into(),
+        ])
+        .unwrap();
+        assert_eq!(parsed.scheduler_fp.as_deref(), Some("0123456789abcdef"));
+        assert_eq!(parsed.task_fp.as_deref(), Some("fedcba9876543210"));
+        assert!(parse_trust_args(&["--scheduler-fp".into()]).is_err());
+        assert!(
+            parse_trust_args(&[
+                "--scheduler-fp".into(),
+                "short".into(),
+                "--task-fp".into(),
+                "fedcba9876543210".into()
+            ])
+            .is_err()
+        );
+        let run = parse_run_args(&["--config".into(), "console.config.json".into()]).unwrap();
+        assert_eq!(run.config.as_deref(), Some("console.config.json"));
+        assert!(run.tls_root_der.is_none());
+        assert!(parse_run_args(&["--config".into()]).is_err());
+        assert!(parse_run_args(&["--bogus".into()]).is_err());
+    }
+
+    #[test]
+    fn noninteractive_trust_pins_on_match_and_refuses_mismatch_without_writing_pin() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::new(dir.path());
+        let lock = NodeLock::acquire(&paths).unwrap();
+        let connection = save_connection(&paths, "wss://one.example/ws", "key-one", 1).unwrap();
+        let ack = test_ack();
+        let scheduler_fp = fingerprint(&ack.scheduler_pub).unwrap();
+        let task_fp = fingerprint(&ack.task_pub).unwrap();
+        let preview = TrustPreview {
+            connection,
+            ack,
+            scheduler_fp: scheduler_fp.clone(),
+            task_fp: task_fp.clone(),
+        };
+        let wrong = ExpectedFingerprints {
+            scheduler_fp: "0000000000000000".into(),
+            task_fp: task_fp.clone(),
+        };
+        let error = verify_and_commit_trust(&paths, &preview, Some(&wrong), 2).unwrap_err();
+        assert!(error.contains("mismatch"));
+        assert!(load_connection(&paths).unwrap().unwrap().trusted.is_none());
+
+        let no_expected = verify_and_commit_trust(&paths, &preview, None, 2).unwrap_err();
+        assert!(no_expected.contains("no expected fingerprints"));
+        assert!(load_connection(&paths).unwrap().unwrap().trusted.is_none());
+
+        let expected = ExpectedFingerprints {
+            scheduler_fp: scheduler_fp.clone(),
+            task_fp: task_fp.clone(),
+        };
+        let (scheduler, task, already) =
+            verify_and_commit_trust(&paths, &preview, Some(&expected), 3).unwrap();
+        assert_eq!(scheduler, scheduler_fp);
+        assert_eq!(task, task_fp);
+        assert!(!already);
+        let stored = load_connection(&paths).unwrap().unwrap();
+        assert!(stored.trusted.is_some());
+
+        let preview_again = TrustPreview {
+            connection: stored,
+            ack: preview.ack.clone(),
+            scheduler_fp: scheduler_fp.clone(),
+            task_fp: task_fp.clone(),
+        };
+        let (_, _, already_again) =
+            verify_and_commit_trust(&paths, &preview_again, Some(&expected), 4).unwrap();
+        assert!(already_again);
+        drop(lock);
+    }
 
     #[test]
     fn help_and_unknown_commands_have_stable_exit_codes() {

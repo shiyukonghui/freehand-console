@@ -173,7 +173,17 @@ pub async fn run_node_with_options(
     paths: RuntimePaths,
     options: NodeOptions,
 ) -> Result<(), String> {
-    let _lock = NodeLock::acquire(&paths)?;
+    let lock = NodeLock::acquire(&paths)?;
+    run_node_with_options_locked(paths, options, lock).await
+}
+
+/// Run the supervisor while the caller keeps the runtime lock alive across
+/// bootstrap and run, avoiding a release/reacquire race or self-lock.
+pub async fn run_node_with_options_locked(
+    paths: RuntimePaths,
+    options: NodeOptions,
+    _lock: NodeLock,
+) -> Result<(), String> {
     let supervisor = Supervisor::open_with_options(paths, options).await?;
     supervisor.run().await
 }

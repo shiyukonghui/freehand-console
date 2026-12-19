@@ -9,6 +9,7 @@
 //! never printed or persisted by the test or by fh-node.
 
 use fh_node::backend::{BackendStore, sha256_file};
+use fh_node::bootstrap::{commit_trust, probe_trust_with_root};
 use fh_node::runtime::{NodeOptions, run_node_with_options};
 use fh_node::snapshot::read_snapshot;
 use fh_node::storage::{RuntimePaths, safe_join};
@@ -967,4 +968,101 @@ async fn loopback_wss_reconnect_isolates_reused_inbound_mid_by_session() {
 
     node.abort();
     let _ = node.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn probe_trust_with_root_uses_extra_anchor_and_only_pins_on_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = RuntimePaths::new(dir.path());
+    let tls = test_tls();
+    let other_tls = test_tls();
+    let mut scheduler =
+        start_scheduler(tls.acceptor.clone(), "Bearer loopback-connection-key").await;
+    let scheduler_seed = hex::encode([31u8; 32]);
+    let task_seed = hex::encode([32u8; 32]);
+    let scheduler_pub = signing_public_key_hex(&scheduler_seed).unwrap();
+    let task_pub = signing_public_key_hex(&task_seed).unwrap();
+    let expected_scheduler_fp = fh_protocol::sign::fingerprint(&scheduler_pub).unwrap();
+    let expected_task_fp = fh_protocol::sign::fingerprint(&task_pub).unwrap();
+    save_connection(&paths, &scheduler.url, CONN_API_KEY, now_ms()).unwrap();
+
+    // A different self-signed root must not be trusted, and system roots do not
+    // trust the test CA either.
+    let rejected = match probe_trust_with_root(&paths, now_ms(), Some(&other_tls.root_der)).await {
+        Ok(_) => panic!("unexpectedly trusted a different self-signed root"),
+        Err(error) => error,
+    };
+    assert!(
+        rejected.contains("scheduler connection failed"),
+        "unexpected TLS rejection: {rejected}"
+    );
+
+    let probe_paths = paths.clone();
+    let probe_root = tls.root_der.clone();
+    let probe = tokio::spawn(async move {
+        probe_trust_with_root(&probe_paths, now_ms(), Some(&probe_root)).await
+    });
+    let mut ws = tokio::time::timeout(Duration::from_secs(15), scheduler.connections.recv())
+        .await
+        .expect("timed out waiting for probe connection")
+        .expect("scheduler connection channel closed");
+    let hello = recv_frame(&mut ws).await;
+    assert_eq!(hello.frame_kind(), Some(FrameKind::Hello));
+    send_frame(
+        &mut ws,
+        response(
+            FrameKind::HelloAck,
+            json!({
+                "session_id": "probe-session",
+                "conn_id": CONN_ID,
+                "scheduler_pub": scheduler_pub,
+                "task_pub": task_pub,
+                "model": null,
+                "backend_policy": null,
+                "server_ts": now_ms()
+            }),
+        ),
+    )
+    .await;
+    let preview = probe.await.unwrap().unwrap();
+    assert_eq!(preview.scheduler_fp, expected_scheduler_fp);
+    assert_eq!(preview.task_fp, expected_task_fp);
+    assert!(preview.connection.trusted.is_none());
+    assert!(load_connection(&paths).unwrap().unwrap().trusted.is_none());
+
+    commit_trust(&paths, &preview, now_ms()).unwrap();
+    assert!(load_connection(&paths).unwrap().unwrap().trusted.is_some());
+    drop(ws);
+
+    // Once pinned, the probe still requires the extra root and validates the
+    // pinned keys returned by the scheduler.
+    let probe_paths = paths.clone();
+    let probe_root = tls.root_der.clone();
+    let probe = tokio::spawn(async move {
+        probe_trust_with_root(&probe_paths, now_ms(), Some(&probe_root)).await
+    });
+    let mut ws = tokio::time::timeout(Duration::from_secs(15), scheduler.connections.recv())
+        .await
+        .expect("timed out waiting for pinned probe connection")
+        .expect("scheduler connection channel closed");
+    let hello = recv_frame(&mut ws).await;
+    assert_eq!(hello.frame_kind(), Some(FrameKind::Hello));
+    send_frame(
+        &mut ws,
+        response(
+            FrameKind::HelloAck,
+            json!({
+                "session_id": "probe-session-2",
+                "conn_id": CONN_ID,
+                "scheduler_pub": scheduler_pub,
+                "task_pub": task_pub,
+                "model": null,
+                "backend_policy": null,
+                "server_ts": now_ms()
+            }),
+        ),
+    )
+    .await;
+    let pinned_preview = probe.await.unwrap().unwrap();
+    assert!(pinned_preview.connection.trusted.is_some());
 }

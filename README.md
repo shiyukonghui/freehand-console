@@ -73,6 +73,68 @@ fh-console plans
 
 6. 需要停止节点时，在运行 `run` 的终端按第一次 `Ctrl+C`：节点停止接收新任务并断开调度器，但等待正在执行的任务结束并把终态写入 outbox；再按一次 `Ctrl+C` 强制退出。
 
+## 配置文件启动（run --config）
+
+对于已经由服务端管理员签发节点凭据的部署，可以用一份 JSON 配置完成引导并前台运行节点，不需要先手动执行 `config set` 和 `trust`：
+
+~~~powershell
+fh-console run --config console.config.json
+~~~
+
+配置模板为 `console.config.example.json`（入库）；本地 `console.config.json`、`*.credential.json` 已加入 `.gitignore`，不应提交。配置中的所有相对路径以配置文件所在目录为基准。配置文件、`apikey_file` 与根证书文件应限制为本机用户可读。
+
+### 字段说明
+
+| 字段 | 必填 | 说明 |
+|---|---|---|
+| `runtime_dir` | 是 | 本机运行目录，绝对路径或相对配置文件目录；目录布局与 `FH_RUNTIME_DIR` 相同。配置模式不使用 `FH_RUNTIME_DIR`，查询命令仍通过该环境变量指向同一目录 |
+| `scheduler_url` | 是 | 调度器 WSS 地址；必须为 `wss://`，不能包含用户名密码、查询串或片段，保存前会规范化 |
+| `apikey` / `apikey_file` | 二选一 | 连接 apikey 明文或纯文本文件路径（路径相对配置文件目录，只读取一个 key）。两者都非空视为冲突；空字符串视为未提供；都未提供报错。apikey 内容不在日志/错误中输出 |
+| `node_id` | 否 | 服务端签发的节点标识（1–64 位字母、数字、点、下划线、短横线）。提供时写入/核对 `<runtime_dir>/trust/node.json`；若运行目录已绑定不同 `node_id` 则报错拒绝，避免凭据与节点错配。未提供时沿用已有值或随机生成 `n_<hex>` |
+| `tls_root_ca_file` | 否 | 私有 CA 根证书文件（PEM 首个 CERTIFICATE 块或原始 DER）。仅作为额外信任锚加入正常根证书池，证书链和主机名校验始终开启；未提供时使用系统根证书 |
+| `expected` | 条件必填 | `{"scheduler_fp":"16位小写hex","task_fp":"16位小写hex"}`。运行目录尚未固定公钥（首次运行或更换了 `scheduler_url`）时必须提供；提供后握手本地计算结果必须与两枚指纹完全一致才会写入固定值；已有固定公钥时若提供也必须一致 |
+
+### 配置模式行为
+
+1. 读取并严格解析配置（未知字段会被拒绝），校验 URL、node_id、指纹格式与字段组合，并读取 apikey 与根证书（校验为单个 ASN.1 SEQUENCE）。
+2. 创建运行目录布局并取得独占锁，全程持有到节点退出，避免引导与运行之间的锁竞态或自锁。
+3. 核对/写入 `trust/node.json`；调用与 `config set` 相同的逻辑保存 `scheduler_url` 与 `conn_apikey`（同地址保留已有固定公钥，地址变化则清除旧固定值）。
+4. 用保存后的连接信息做一次 `hello`/`hello_ack` 握手：若已有固定公钥则校验握手公钥一致；若配置了 `expected` 则比较本地计算的指纹。校验通过后原子写入固定公钥（若尚未固定）。
+5. 直接进入节点前台运行；断线重连、outbox、排空、`Ctrl+C` 语义与手动流程完全一致。
+
+幂等性：节点停止后用同一配置再次运行会复用运行目录中的 `conn_apikey`、`node.json` 与已固定公钥，不会重建节点。更换 `apikey` 但保持地址不变时保留固定公钥；更换 `scheduler_url` 后需要重新提供 `expected` 或先做一次显式信任确认。
+
+退出码：参数错误返回 `2`；配置无效/缺失、根证书读取失败、缺 `expected`、握手/认证失败或指纹不一致返回 `3` 且不会覆盖已有固定公钥；运行目录锁冲突、认证后的运行时异常返回 `4`；正常排空返回 `0`。
+
+### 单机测试与跨机部署
+
+单机测试时，服务端与通讯器各自运行自己的配置与命令：服务端由 worldTodo 仓库的 `deploy/start-server.mjs start --config deploy/worldtodo.config.json` 托管启动并签发节点（`provision-node --out <credential.json>` 或组织页/API）；通讯器本机配置例如：
+
+~~~json
+{
+  "runtime_dir": "D:/ZenTao/worldTodo/tmp/worldtodo-run/console-runtime",
+  "scheduler_url": "wss://127.0.0.1:18443/scheduler/ws",
+  "node_id": "n_cfg_example",
+  "apikey_file": "D:/secure/conn_apikey.txt",
+  "apikey": "",
+  "tls_root_ca_file": "D:/ZenTao/worldTodo/tmp/worldtodo-run/certs/ca.der",
+  "expected": { "scheduler_fp": "0123456789abcdef", "task_fp": "fedcba9876543210" }
+}
+~~~
+
+`apikey_file` 是只含 apikey 的纯文本文件（从凭据 JSON 提取），不是凭据 JSON 本身。签发后另开终端查询状态需要设置 `FH_RUNTIME_DIR` 为配置里的 `runtime_dir`：
+
+~~~powershell
+$env:FH_RUNTIME_DIR = 'D:/ZenTao/worldTodo/tmp/worldtodo-run/console-runtime'
+fh-console status --json
+~~~
+
+跨机部署时，通讯器机器只需复制 `fh-console` 可执行文件、自己的 `console.config.json`、apikey 文件与（使用私有 CA 时）CA 文件；配置里只填写本机相对/绝对路径与远端 `scheduler_url`，不包含 worldTodo 仓库路径、数据库凭据或管理员密码，也不需要安装 Node.js。服务端管理员提供：
+
+- 节点凭据（`provision-node` 输出的 `node_id`、`conn_id`、一次性明文 `apikey`、`scheduler_url` 与 `expected` 指纹；`conn_id` 无需写入通讯器配置）；
+- CA 根证书副本（若使用私有 CA/本地代理；将 `tls_root_der_file` 指向的 `ca.der` 或 `ca.pem` 复制到通讯器机器并在配置中引用）；
+- 通讯器可达的 WSS 地址与制品地址；后端 manifest 中的制品 URL 也必须对通讯器机器可达，跨机前由管理员用可达地址重新发布/更新后端。
+
 ## 命令行约定
 
 ### 基本格式
@@ -104,8 +166,8 @@ fh-console <命令> [参数...]
 |---|---|---|
 | `config set` | 可用 | 拒绝（运行目录独占锁被占用） |
 | `config show` | 可用 | 可用（只读） |
-| `trust` | 可用，需交互终端 | 拒绝（运行目录独占锁被占用） |
-| `run` | 启动节点 | 第二个实例会因锁失败 |
+| `trust` | 可用；交互模式需终端，传入 `--scheduler-fp`/`--task-fp` 可非交互 | 拒绝（运行目录独占锁被占用） |
+| `run` / `run --config` | 启动节点（配置模式先完成引导） | 第二个实例会因锁失败 |
 | `status`、`backends`、`executors`、`tasks`、`plans` | 通常返回快照缺失 | 可用（只读快照） |
 
 不存在“提交任务”“取消任务”“创建沙箱”“删除后端”等直接操作命令。这些状态转移只接受来自调度器的已验签消息。
@@ -225,15 +287,21 @@ trust: not pinned (run fh-console trust)
 
 ~~~text
 fh-console trust
+fh-console trust --scheduler-fp <16hex> --task-fp <16hex> [--tls-root-der <path>]
 ~~~
 
-首次固定调度器公钥和任务公钥。
+首次固定调度器公钥和任务公钥。支持交互确认与非交互校验两种模式：
+
+- 不带指纹参数时为交互模式：必须在交互终端中运行，打印本地计算的两个指纹后逐个输入确认。
+- 同时提供 `--scheduler-fp` 与 `--task-fp` 时为非交互模式：不要求终端，握手后把本地计算的指纹（归一化为小写）与参数比较；一致则固定，不一致返回退出码 `3` 且不写入固定值；已固定且匹配时成功返回，但传入的预期指纹仍会核对。
+- 只提供其中一个指纹参数、参数格式非法（必须 16 位十六进制）或出现未知参数返回退出码 `2`。
+- `--tls-root-der <path>` 可配合两种模式使用，读取 PEM（首个 CERTIFICATE 块）或 DER 根证书，仅增加信任锚，不关闭证书链或主机名校验。
 
 执行前置条件：
 
 - 已通过 `config set` 配置调度器 URL 和连接 apikey；
 - 节点未运行（会取得运行目录独占锁）；
-- 标准输入是交互终端，非交互调用会直接失败并返回退出码 `2`。
+- 交互模式要求标准输入是交互终端，非交互调用会返回退出码 `2`；非交互模式需同时提供两个指纹参数。
 
 流程：
 
@@ -252,15 +320,27 @@ fh-console trust
 - 已固定公钥与调度器不一致时返回信任错误，不提供强制覆盖选项。协议尚未定义公钥轮换流程，需要人工按部署流程处理。
 - `trust` 本身不发送 `trust.pin`；之后运行 `run` 时，确认公钥与固定值一致后才发送 `trust.pin` 进入就绪态。
 
+非交互固定示例（指纹来自服务端签发凭据或部署信息）：
+
+~~~powershell
+fh-console trust --scheduler-fp 10ba682c8ad13513 --task-fp 1325b850c2871916 --tls-root-der D:/run/certs/ca.der
+~~~
+
 ### run
 
 ~~~text
 fh-console run
+fh-console run --tls-root-der <path>
+fh-console run --config <file>
 ~~~
 
-在前台运行通讯器节点。不接受额外参数。
+在前台运行通讯器节点。支持三种启动形式：
 
-启动条件：
+- `run`：手动流程，要求运行目录已配置连接并固定公钥；不接受额外参数。
+- `run --tls-root-der <path>`：手动流程下追加私有 CA 根证书（PEM 或 DER）；不关闭证书链或主机名校验。
+- `run --config <file>`：按配置文件一次性完成引导与运行，详见上文“配置文件启动”；`--config` 与 `--tls-root-der` 互斥，配置无效、缺指纹或握手失败返回 `3`。
+
+手动流程启动条件：
 
 - 运行目录可取得独占锁；
 - 已配置调度器 URL 和连接 apikey；
@@ -284,8 +364,9 @@ fh-console run
 退出码：
 
 - 正常排空结束返回 `0`；
-- 缺少配置、未固定公钥或信任不匹配返回 `3`；
-- 连接认证失败、运行目录锁冲突、运行时构建失败或其他异常返回 `4`。
+- 未知参数、缺少参数值或 `--config` 与 `--tls-root-der` 同时使用返回 `2`；
+- 配置无效/缺失、根证书读取失败、未固定公钥、握手失败、指纹不匹配或信任不匹配返回 `3`（配置模式不会覆盖已有固定公钥）；
+- 认证后的运行时错误、运行目录锁冲突、运行时构建失败或其他异常返回 `4`。
 
 ### status
 
@@ -494,14 +575,15 @@ fh-console trust
 fh-console run
 ~~~
 
-所有 CLI 命令都读取同一个 `FH_RUNTIME_DIR`；在 A 终端运行节点时，B 终端查询命令也需要使用相同的环境变量。
+所有手动流程命令和查询命令都读取同一个 `FH_RUNTIME_DIR`；在 A 终端运行节点时，B 终端查询命令也需要使用相同的环境变量。使用 `run --config` 时，节点运行目录取自配置中的 `runtime_dir`（不使用 `FH_RUNTIME_DIR`），因此另开终端的 `status/backends/executors/tasks/plans` 查询仍需把 `FH_RUNTIME_DIR` 设为同一个目录。
 
 运行期间没有热更新入口：修改调度器地址、连接 apikey 或重新确认信任时，先正常停止 `run`，再执行离线命令并重新启动。
 
 ## 安全边界
 
 - 连接 apikey 只作为 WSS Upgrade 请求头中的 `Authorization: Bearer <conn_apikey>` 出现，不进入帧体、URL、日志或命令行参数。
-- TLS 证书校验始终开启，不支持跳过证书校验；公钥通过 `trust` 人工确认后固定，后续连接发现公钥变化立即拒绝。
+- TLS 证书校验始终开启，不支持跳过证书校验；`--tls-root-der` 与配置中的 `tls_root_ca_file` 都只追加根证书信任锚。公钥通过 `trust` 人工/预期指纹确认或配置中的 `expected` 校验后固定，后续连接发现公钥变化立即拒绝。
+- 配置文件中的 `apikey`/`apikey_file` 与凭据输出文件属于秘密，应限制文件权限且不入库；错误信息只报告路径、字段或不含密钥的握手错误，不回显 apikey。
 - 模型凭据只通过 `model.credential` 进入内存，不写入运行目录、状态快照或日志；只有对应的任务子进程环境通过 `rungvx -e <NAME>` 获得该值。
 - 子进程启动前会清空继承环境，只保留固定的无秘密系统变量白名单和本次请求显式传入的环境变量。
 - 后端清单和制品在安装前进行 Ed25519 验签及 SHA-256/大小校验；只采集白名单内的 `result.md`、`meta.json` 和 `journal.jsonl`（兼容旧 `journal.log`）。
@@ -514,8 +596,12 @@ fh-console run
 |---|---|
 | `scheduler is not configured` | 尚未执行 `config set`，先配置调度器 URL 和连接 apikey |
 | `scheduler keys are not pinned` | 已配置连接但未固定公钥，先执行 `fh-console trust` |
-| `trust requires an interactive terminal` | `trust` 必须在可交互的终端中执行，不能用于管道或无人值守脚本 |
-| `scheduler fingerprint did not match; nothing was pinned` | 输入的调度器指纹与本地计算值不一致，重新核对部署信息后再执行 |
+| `trust requires an interactive terminal` | 交互模式 `trust` 必须在可交互的终端中执行；无人值守请同时传入 `--scheduler-fp` 与 `--task-fp` 使用非交互模式 |
+| `scheduler fingerprint did not match; nothing was pinned` | 交互输入的调度器指纹与本地计算值不一致，重新核对部署信息后再执行 |
+| `scheduler fingerprint mismatch` / `task fingerprint mismatch` | 配置中的 `expected` 或非交互 `trust` 参数与握手公钥计算值不一致；不会写入固定值，核对服务端 seed、`expected` 或节点凭据后重试 |
+| `scheduler keys are not pinned ... config has no expected fingerprints` | 首次用该 `scheduler_url` 启动且运行目录尚未固定公钥；在配置中补充 `expected.scheduler_fp` 与 `expected.task_fp` |
+| `runtime ... is already bound to node_id ...` | 运行目录的 `trust/node.json` 与配置 `node_id` 不一致；改用匹配的 `node_id`/运行目录，或在停止节点并备份后清理运行目录 |
+| `invalid config ... unknown field` / `scheduler_url: ...` | 配置文件含未知字段、缺少必填字段或 URL/指纹格式非法；对照 `console.config.example.json` 与字段表修正 |
 | `trust_mismatch` | 本次握手公钥与本地固定公钥不一致，节点会拒绝连接；确认调度器是否更换密钥，当前版本不提供强制覆盖 |
 | `unauthorized` / HTTP 401/403 | 连接 apikey 无效或已吊销，停止节点后重新执行 `config set` 更新 key |
 | `runtime ... is already locked` | 已有一个 `run` 节点或另一个 `config set`/`trust` 正在运行，先停止占用进程 |

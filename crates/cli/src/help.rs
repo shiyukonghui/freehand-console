@@ -12,7 +12,11 @@ pub const OVERVIEW: &str = r#"fh-console - FreeHand 通讯器命令行
   config set --scheduler <wss-url>   配置调度器地址，并从标准输入读取连接 apikey
   config show [--json]               查看非敏感连接配置和公钥固定状态
   trust                              交互确认并固定调度器和任务公钥
+  trust --scheduler-fp <16hex> --task-fp <16hex> [--tls-root-der <path>]
+                                     非交互校验并固定公钥（无需终端）
   run                                在前台运行通讯器节点
+  run --config <file>                按配置文件一次性完成引导并前台运行节点
+  run --tls-root-der <path>          手动配置流程下追加私有 CA 根证书
   status [--json]                    查看节点连接、租约和汇总状态
   backends [--json]                  查看后端 revision 状态
   executors [--json]                 查看受管执行槽
@@ -20,12 +24,17 @@ pub const OVERVIEW: &str = r#"fh-console - FreeHand 通讯器命令行
   plans [--json]                     查看后端移除计划
   help [命令]                        查看总览或指定命令的详细指南
 
-常用流程:
+常用流程（手动配置）:
   1. fh-console config set --scheduler wss://scheduler.example/ws
-  2. fh-console trust
+  2. fh-console trust（或提供 --scheduler-fp/--task-fp 非交互固定）
   3. fh-console run
   4. 另开终端执行 fh-console status
   5. 在 run 终端按 Ctrl+C 进入排空；再按一次强制退出
+
+常用流程（配置文件）:
+  1. 准备 console.config.json（模板见 console.config.example.json）
+  2. fh-console run --config console.config.json
+  3. 另开终端执行 fh-console status
 
 退出码:
   0  成功
@@ -36,7 +45,8 @@ pub const OVERVIEW: &str = r#"fh-console - FreeHand 通讯器命令行
 提示:
   使用 fh-console help <命令> 查看该命令的参数、行为和示例。
   查询类命令（status/backends/executors/tasks/plans）只读取状态快照，不修改节点。
-  连接 apikey 不接受命令行参数或环境变量，只从标准输入读取。
+  手动流程的连接 apikey 只从标准输入读取，不接受命令行参数或环境变量；
+  配置文件流程仅从配置字段 apikey 或 apikey_file 读取，不在日志中输出。
 "#;
 
 pub const CONFIG: &str = r#"配置管理命令
@@ -105,33 +115,44 @@ pub const CONFIG_SHOW: &str = r#"查看非敏感连接配置
   3  尚未配置调度器或本地配置无效
 "#;
 
-pub const TRUST: &str = r#"交互确认并固定调度器公钥和任务公钥
+pub const TRUST: &str = r#"确认并固定调度器公钥和任务公钥
 
 用法:
   fh-console trust
+  fh-console trust --scheduler-fp <16hex> --task-fp <16hex> [--tls-root-der <path>]
+
+参数:
+  --scheduler-fp <16hex>  预期调度器公钥指纹（16 位十六进制，比较时归一化为小写）
+  --task-fp <16hex>       预期任务公钥指纹（16 位十六进制，比较时归一化为小写）
+  --tls-root-der <path>   追加一个私有 CA 根证书（PEM 或 DER）；不关闭证书链或主机名校验
+
+模式:
+  - 交互模式（不带指纹参数）：必须在交互终端中运行，打印指纹后逐个输入确认。
+  - 非交互模式（两个指纹参数同时提供）：不要求交互终端，握手后直接比较本地计算的
+    指纹；一致则固定，不一致返回退出码 3 且不写入任何固定值。
+  - 只提供其中一个指纹参数或出现未知参数属于用法错误（退出码 2）。
 
 前置条件:
-  - 已通过 fh-console config set 配置调度器 URL 和连接 apikey。
+  - 已通过 fh-console config set 或 fh-console run --config 保存调度器 URL 和连接 apikey。
   - 节点未运行（会取得运行目录独占锁）。
-  - 必须在交互终端中运行，非交互调用会被拒绝。
 
 流程:
   1. 使用 TLS 建立 WSS 连接并完成 hello / hello_ack 握手。
   2. 在本地分别计算调度器公钥和任务公钥的 SHA-256 前 16 个十六进制字符。
-  3. 打印两个指纹，与调度器部署信息核对后依次输入确认。
-  4. 两个指纹都正确后才原子写入固定公钥和指纹。
+  3. 交互模式打印指纹并逐个输入确认；非交互模式将本地指纹与参数比较。
+  4. 校验通过后才原子写入固定公钥和指纹。
 
 说明:
   - 本命令只做握手预检，不发送业务帧、不写后端目录、不启动任务。
-  - 任一指纹输入错误都不会写入固定值。
+  - 任一指纹不匹配都不会写入固定值。
   - 已固定公钥与调度器不一致时拒绝连接，不提供强制覆盖选项。
-  - 已固定且匹配时只提示匹配并成功返回。
+  - 已固定且匹配时只提示匹配并成功返回；非交互模式仍会核对传入指纹。
   - 本命令不发送 trust.pin；随后运行 fh-console run 时才会发送。
 
 退出码:
   0  固定成功或已固定且匹配
-  2  非交互终端或带了多余参数
-  3  未配置、握手失败、指纹不匹配或调度器公钥与已固定值不一致
+  2  非交互终端（交互模式）、参数不完整或带了未知参数
+  3  未配置、根证书读取失败、握手失败、指纹不匹配或调度器公钥与已固定值不一致
   4  节点正在运行，运行目录被占用
 "#;
 
@@ -139,13 +160,38 @@ pub const RUN: &str = r#"在前台运行通讯器节点
 
 用法:
   fh-console run
+  fh-console run --tls-root-der <path>
+  fh-console run --config <file>
 
-前置条件:
+参数:
+  --config <file>         配置文件启动：按配置文件一次性完成运行目录引导、节点 ID 写入/核对、
+                          连接配置保存、根证书加载、握手校验/公钥固定，然后在前台运行节点
+  --tls-root-der <path>   手动流程下追加一个私有 CA 根证书（PEM 或 DER）；不关闭证书链或主机名校验
+  --config 与 --tls-root-der 互斥（配置内已有 tls_root_ca_file 字段）。
+
+手动流程前置条件（无 --config）:
   - 运行目录未被占用。
   - 已配置调度器 URL 和连接 apikey。
   - 已通过 fh-console trust 固定公钥，且与调度器握手返回的公钥一致。
 
-行为:
+配置文件字段（console.config.json，JSON，未知字段会被拒绝）:
+  runtime_dir       必填，本机运行目录（绝对路径或相对配置文件所在目录）
+  scheduler_url     必填，必须为 wss://，不能带用户信息、查询串或片段
+  apikey / apikey_file
+                    二选一（不能同时提供；空串视为未提供）；apikey_file 路径相对配置文件目录
+  node_id           可选，服务端签发的节点标识；若运行目录已绑定不同 node_id 则报错
+  tls_root_ca_file  可选，PEM 或 DER 根证书，仅增加信任锚
+  expected          可选，{"scheduler_fp":"16位小写hex","task_fp":"16位小写hex"}；
+                    首次运行且运行目录尚未固定公钥时必须提供，提供后必须与握手指纹一致
+
+配置模式行为:
+  - 全程持有运行目录独占锁，引导完成后直接进入节点运行，不再次自锁。
+  - 握手失败、配置缺失/无效、指纹不一致返回退出码 3；锁冲突、认证或运行异常返回退出码 4。
+  - 已固定公钥且地址未变时复用固定值；仅更换 apikey 保留固定公钥，修改调度器 URL 会清除旧固定值。
+  - 不依赖 worldTodo 仓库或服务端文件，配置与凭据文件需由运营者限制权限且不入库。
+  - 日志与错误不输出连接 apikey 的内容、长度或片段。
+
+节点行为（两种启动方式一致）:
   - 不会询问配置或指纹；未就绪时直接输出原因并退出。
   - 连接 wss:// 调度器，接收已签名后端和任务，管理本机执行槽并驱动 rungvx。
   - 断线后自动退避重连；退避期间完成的在跑任务会先写入持久 outbox，
@@ -159,8 +205,8 @@ pub const RUN: &str = r#"在前台运行通讯器节点
 
 退出码:
   0  正常排空后退出
-  2  带了多余参数
-  3  缺少配置、未固定公钥或信任不匹配
+  2  未知参数、缺少参数值或 --config 与 --tls-root-der 同时使用
+  3  配置无效/缺失、根证书读取失败、未固定公钥、握手失败或信任/指纹不匹配
   4  认证失败、运行目录被占用、节点异常停止等运行时错误
 "#;
 
@@ -336,7 +382,11 @@ mod tests {
         }
         assert!(topic("config set").unwrap().contains("--scheduler"));
         assert!(topic("trust").unwrap().contains("交互终端"));
+        assert!(topic("trust").unwrap().contains("--scheduler-fp"));
+        assert!(topic("trust").unwrap().contains("--tls-root-der"));
         assert!(topic("run").unwrap().contains("Ctrl+C"));
+        assert!(topic("run").unwrap().contains("--config <file>"));
+        assert!(topic("run").unwrap().contains("tls_root_ca_file"));
         assert!(topic("nope").is_none());
     }
 }

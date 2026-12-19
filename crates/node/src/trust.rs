@@ -57,7 +57,9 @@ pub fn validate_scheduler_url(raw: &str) -> Result<String, String> {
 }
 
 pub fn normalize_api_key(raw: &str) -> Result<SecretString, String> {
-    let trimmed = raw.trim();
+    // Windows PowerShell 5.1 pipelines may prepend a UTF-8 BOM when piping a
+    // key to stdin; it is transport framing, never part of the apikey.
+    let trimmed = raw.trim().trim_start_matches('\u{feff}').trim();
     if trimmed.is_empty() {
         return Err("connection apikey is empty".to_owned());
     }
@@ -228,6 +230,13 @@ mod tests {
             backend_policy: serde_json::Value::Null,
             server_ts: 1,
         }
+    }
+
+    #[test]
+    fn api_key_normalization_strips_whitespace_and_bom() {
+        let key = normalize_api_key("\u{feff}  key-with-bom \r\n").unwrap();
+        assert_eq!(key.expose(), "key-with-bom");
+        assert!(normalize_api_key("\u{feff} \r\n").is_err());
     }
 
     #[test]

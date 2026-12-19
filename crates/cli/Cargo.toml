@@ -13,8 +13,13 @@ path = "src/main.rs"
 fh-core.workspace = true
 fh-node.workspace = true
 fh-protocol.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+base64.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread"] }
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
