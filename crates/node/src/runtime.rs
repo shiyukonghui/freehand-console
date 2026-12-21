@@ -367,8 +367,23 @@ impl Supervisor {
         paths.ensure_layout()?;
         let _ = cleanup_orphan_repos(&paths.sessions_dir());
         let node_id = load_or_create_node_id(&paths)?;
-        let backend = BackendStore::open(&paths)?;
+        let mut backend = BackendStore::open(&paths)?;
+        let trusted_pub = load_connection(&paths)
+            .ok()
+            .flatten()
+            .and_then(|connection| connection.trusted)
+            .map(|trusted| trusted.scheduler_pub);
+        if backend.repair_active_storage(trusted_pub.as_deref())? {
+            eprintln!(
+                "backend active revision files are missing/corrupt; cleared active state to re-download"
+            );
+        }
         let mut pool = ExecutorPool::open(&paths)?;
+        pool.retain_active_only(
+            backend
+                .active()
+                .map(|active| (active.backend_id.as_str(), active.revision)),
+        )?;
         let mut tasks = TaskStore::open(&paths)?;
         let mut outbox = Outbox::open(&paths)?;
         let mut fences = RequestFence::open(&paths)?;
@@ -1096,13 +1111,27 @@ impl Supervisor {
     }
 
     fn capacity_frame(&self, now: i64) -> Frame {
+        let mut slots = if self.update_draining {
+            Vec::new()
+        } else {
+            self.pool.capacity_slots()
+        };
+        let active_ready = self.backend.active().cloned().filter(|active| {
+            self.backend
+                .record(&active.backend_id, active.revision)
+                .is_some_and(|record| {
+                    !record.retired && matches!(record.state.as_str(), "active" | "installed")
+                })
+        });
+        match active_ready {
+            Some(active) => slots.retain(|slot| {
+                slot.backend_id == active.backend_id && slot.revision == active.revision
+            }),
+            None => slots.clear(),
+        }
         let body = CapacityUpdate {
             node_id: self.node_id.clone(),
-            slots: if self.update_draining {
-                Vec::new()
-            } else {
-                self.pool.capacity_slots()
-            },
+            slots,
             ts: now,
         };
         Frame::new(
@@ -2377,6 +2406,9 @@ impl Supervisor {
         {
             Ok(m) => m,
             Err(_) => {
+                let _ = self
+                    .backend
+                    .repair_active_storage(Some(&self.scheduler_pub));
                 return Ok(vec![self.reject_task(
                     now,
                     &task_id,
@@ -5271,5 +5303,25 @@ mod tests {
         assert_eq!(download_retry_delay_ms(2), 4_000);
         assert_eq!(download_retry_delay_ms(3), 8_000);
         assert_eq!(download_retry_delay_ms(10), 30_000);
+    }
+
+    #[tokio::test]
+    async fn startup_repairs_missing_active_revision_and_hides_stale_slots() {
+        let (_dir, sup, _sched_seed, _task_seed) = fixture().await;
+        let paths = sup.paths.clone();
+        assert!(sup.backend.active().is_some());
+        assert!(!sup.pool.slots().is_empty());
+        drop(sup);
+        std::fs::remove_dir_all(paths.backend_dir().join("revisions").join("1")).unwrap();
+        let sup = Supervisor::open_with_options(paths, NodeOptions::default())
+            .await
+            .unwrap();
+        assert!(sup.backend.active().is_none());
+        assert!(sup.pool.slots().is_empty());
+        let cap = sup.capacity_frame(123);
+        assert_eq!(cap.body["slots"], json!([]));
+        let record = sup.backend.record("gvx-test", 1).unwrap();
+        assert_eq!(record.state, "rejected");
+        assert_eq!(record.health.as_deref(), Some("missing_files"));
     }
 }

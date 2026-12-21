@@ -83,6 +83,25 @@ impl ExecutorPool {
         &self.slots
     }
 
+    /// Drop persisted slots that do not belong to the currently active
+    /// backend revision (for example stale executors.json entries left after
+    /// the installed revision directory was removed).
+    pub fn retain_active_only(&mut self, active: Option<(&str, u64)>) -> Result<bool, String> {
+        let before = self.slots.len();
+        match active {
+            Some((backend_id, revision)) => {
+                self.slots
+                    .retain(|slot| slot.backend_id == backend_id && slot.revision == revision);
+            }
+            None => self.slots.clear(),
+        }
+        let changed = self.slots.len() != before;
+        if changed {
+            self.save()?;
+        }
+        Ok(changed)
+    }
+
     fn save(&self) -> Result<(), String> {
         atomic_write_json(
             &self.paths.backend_dir().join("executors.json"),

@@ -109,6 +109,87 @@ impl BackendStore {
         atomic_write_json(&self.paths.backend_dir().join("index.json"), &self.index)
     }
 
+    /// Validate that the recorded active revision still has an installed
+    /// manifest and artifact files matching the manifest sizes. If an operator
+    /// deleted/corrupted the old revision directory, drop the active pointer,
+    /// mark the record rejected and remove the broken revision so the next
+    /// backend.offer can download a clean copy instead of advertising a bogus
+    /// ready slot.
+    pub fn repair_active_storage(&mut self, scheduler_pub: Option<&str>) -> Result<bool, String> {
+        let Some(active) = self.active.clone() else {
+            return Ok(false);
+        };
+        let Some(record_index) = self.index.revisions.iter().position(|record| {
+            record.backend_id == active.backend_id && record.revision == active.revision
+        }) else {
+            self.active = None;
+            let _ = fs::remove_file(self.paths.backend_dir().join("active.json"));
+            return Ok(true);
+        };
+        let record = self.index.revisions[record_index].clone();
+        let mut valid = !record.retired && matches!(record.state.as_str(), "active" | "installed");
+        if valid {
+            let revision_dir = self.revision_dir(active.revision);
+            let raw = match fs::read(revision_dir.join("manifest.json")) {
+                Ok(raw) => raw,
+                Err(_) => {
+                    valid = false;
+                    Vec::new()
+                }
+            };
+            if valid {
+                let manifest: Result<Manifest, String> =
+                    match scheduler_pub {
+                        Some(public_key) => verify_manifest_bytes(&raw, public_key)
+                            .map_err(|error| error.to_string()),
+                        None => serde_json::from_slice::<Manifest>(&raw)
+                            .map_err(|error| error.to_string()),
+                    };
+                match manifest {
+                    Ok(manifest)
+                        if manifest.backend_id == active.backend_id
+                            && manifest.revision == active.revision =>
+                    {
+                        for artifact in &manifest.artifacts {
+                            let relative = match manifest.artifact_relative_path(artifact) {
+                                Ok(relative) => relative,
+                                Err(_) => {
+                                    valid = false;
+                                    break;
+                                }
+                            };
+                            let path = match safe_join(&revision_dir.join("artifacts"), &relative) {
+                                Ok(path) => path,
+                                Err(_) => {
+                                    valid = false;
+                                    break;
+                                }
+                            };
+                            match fs::metadata(&path) {
+                                Ok(meta) if meta.is_file() && meta.len() == artifact.size => {}
+                                _ => {
+                                    valid = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    _ => valid = false,
+                }
+            }
+        }
+        if valid {
+            return Ok(false);
+        }
+        self.active = None;
+        let _ = fs::remove_file(self.paths.backend_dir().join("active.json"));
+        self.index.revisions[record_index].state = "rejected".to_owned();
+        self.index.revisions[record_index].health = Some("missing_files".to_owned());
+        self.save_index()?;
+        remove_dir_if_exists(&self.revision_dir(active.revision))?;
+        Ok(true)
+    }
+
     /// Verify an offer's manifest using the pinned scheduler key and record it
     /// in staging. No artifact from an unsigned manifest is written.
     pub fn receive_offer(

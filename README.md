@@ -422,6 +422,7 @@ fh-console run --config <file>
 - 与调度器建立 TLS/WSS 长连接，发送握手（`caps` 含 `load`、`scale`）、`trust.pin`、`backend.status` 和 `capacity.update`；运行期每 1 s 采样宿主机负载、每 5 s 发送 `load.update`，并接收验签后的 `scale.command` 调整目标槽位与上限后回 `scale.ack`。
 - 断线后自动重连，指数退避并带抖动；`unauthorized`、`trust_mismatch` 等需要人工处理的状态不会无限重试。
 - 后端工件下载支持 `.part` + HTTP Range 断点续传；重连后重复的 `download.grant` 不会并发启动同一工件的第二个写入任务。下载流或响应 60 s 无进展按临时失败处理，按 2 s→30 s 退避重新发送 `backend.accept` 申请新 grant 并续传；已存在且大小/摘要匹配的最终工件会直接复用，避免重下大镜像。完整性校验连续失败 3 次才回 `backend.reject` 并清理 staging。
+- 启动时会校验 `active.json` 指向的后端 revision 安装文件（manifest 验签、三个工件是否存在且大小匹配）；若旧版本目录被删除/损坏，会清除 active 标记、移除残留执行槽并把该 revision 标记为 rejected，随后按新的 `backend.offer` 重新下载。容量上报只统计当前 active/installed 且仍有效的后端槽位，不再把残留槽位当成可用容量。
 - 重连退避期间仍会处理正在运行任务的完成事件，将未确认终态持久化到 `ledger/unacked/`，重连后按原 `mid`、原 `ts`、原 body 重发，并标记 `resent:true`，直到收到 `task.ack` 或 `task.reject`。
 - 维护运行目录下的 `status.json` 快照和心跳。
 - 运行日志写入标准错误。
