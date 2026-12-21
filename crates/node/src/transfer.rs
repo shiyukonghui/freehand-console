@@ -55,6 +55,7 @@ pub fn build_client() -> Result<reqwest::Client, String> {
 /// Build the HTTPS client with normal certificate verification. An optional
 /// DER root only adds a trusted anchor; it never disables verification.
 pub fn build_client_with_root(extra_root_der: Option<&[u8]>) -> Result<reqwest::Client, String> {
+    crate::install_crypto_provider();
     let mut builder = reqwest::Client::builder()
         .https_only(true)
         .redirect(reqwest::redirect::Policy::none())

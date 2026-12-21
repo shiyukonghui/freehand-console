@@ -50,6 +50,7 @@ fn git_askpass_main() -> Option<i32> {
 }
 
 fn main() {
+    fh_node::install_crypto_provider();
     if let Some(code) = git_askpass_main() {
         std::process::exit(code);
     }

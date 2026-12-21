@@ -42,6 +42,7 @@ impl WsConnection {
         api_key: &SecretString,
         extra_root_der: Option<&[u8]>,
     ) -> Result<Self, String> {
+        crate::install_crypto_provider();
         let normalized = validate_scheduler_url(url)?;
         let mut request = normalized
             .as_str()
@@ -51,10 +52,9 @@ impl WsConnection {
         let value = HeaderValue::from_str(&header)
             .map_err(|_| "connection apikey is not a valid HTTP header value".to_owned())?;
         request.headers_mut().insert("authorization", value);
-        let connector = match extra_root_der {
-            Some(der) => Some(Connector::Rustls(Arc::new(build_rustls_config(der)?))),
-            None => None,
-        };
+        let connector = Some(Connector::Rustls(Arc::new(build_rustls_config(
+            extra_root_der,
+        )?)));
         let (stream, _response) = tokio::time::timeout(
             CONNECT_TIMEOUT,
             tokio_tungstenite::connect_async_tls_with_config(request, None, false, connector),
@@ -300,15 +300,19 @@ pub async fn handshake_with_root_and_update(
 }
 
 #[allow(deprecated)] // ring provider is explicitly pinned for this client
-fn build_rustls_config(extra_root_der: &[u8]) -> Result<rustls::ClientConfig, String> {
+fn build_rustls_config(
+    extra_root_der: Option<&[u8]>,
+) -> Result<rustls::ClientConfig, String> {
     let mut roots = rustls::RootCertStore::empty();
     let native = rustls_native_certs::load_native_certs();
     for certificate in native.certs {
         let _ = roots.add(certificate);
     }
-    roots
-        .add(CertificateDer::from(extra_root_der.to_vec()))
-        .map_err(|error| format!("invalid extra TLS root: {error}"))?;
+    if let Some(der) = extra_root_der {
+        roots
+            .add(CertificateDer::from(der.to_vec()))
+            .map_err(|error| format!("invalid extra TLS root: {error}"))?;
+    }
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let config = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
@@ -352,6 +356,13 @@ mod tests {
         assert_eq!(without.version, a.version);
         assert!(!a.client_nonce.is_empty());
         assert_ne!(a.client_nonce, b.client_nonce);
+    }
+
+    #[test]
+    fn rustls_config_builds_without_extra_root_and_with_extra_root() {
+        crate::install_crypto_provider();
+        assert!(build_rustls_config(None).is_ok());
+        assert!(build_rustls_config(Some(b"not-a-cert")).is_err());
     }
 
     #[test]
