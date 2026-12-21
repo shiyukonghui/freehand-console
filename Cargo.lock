@@ -835,7 +835,7 @@ checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
 name = "fh-cli"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "base64 0.22.1",
  "fh-core",
@@ -850,11 +850,11 @@ dependencies = [
 
 [[package]]
 name = "fh-core"
-version = "0.2.2"
+version = "0.2.3"
 
 [[package]]
 name = "fh-gateway"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "fh-core",
  "fh-task",
@@ -867,7 +867,7 @@ dependencies = [
 
 [[package]]
 name = "fh-node"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
@@ -895,7 +895,7 @@ dependencies = [
 
 [[package]]
 name = "fh-protocol"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "ed25519-dalek",
  "getrandom 0.4.4",
@@ -908,7 +908,7 @@ dependencies = [
 
 [[package]]
 name = "fh-task"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "ed25519-dalek",
  "getrandom 0.4.4",

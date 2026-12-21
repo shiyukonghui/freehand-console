@@ -286,6 +286,7 @@ struct Supervisor {
     tls_root: Option<Vec<u8>>,
     executor: Arc<dyn TaskExecutor>,
     downloads: HashMap<(String, u64), DownloadTracker>,
+    download_retries: HashMap<(String, u64), DownloadRetryState>,
     progress_pending: BTreeMap<String, PendingProgress>,
     progress_seq: HashMap<String, u64>,
     last_progress_flush_ms: i64,
@@ -308,6 +309,46 @@ struct Supervisor {
 struct DownloadTracker {
     pending: usize,
     downloaded: Vec<DownloadedArtifact>,
+    failure: Option<(DownloadErrorKind, String)>,
+}
+
+#[derive(Default)]
+struct DownloadRetryState {
+    attempts: u32,
+    integrity_failures: u32,
+    next_at_ms: Option<i64>,
+}
+
+const DOWNLOAD_RETRY_BASE_MS: i64 = 2_000;
+const DOWNLOAD_RETRY_MAX_MS: i64 = 30_000;
+const DOWNLOAD_INTEGRITY_RETRY_LIMIT: u32 = 3;
+
+fn download_retry_delay_ms(attempts: u32) -> i64 {
+    let shift = attempts.saturating_sub(1).min(4);
+    (DOWNLOAD_RETRY_BASE_MS << shift).min(DOWNLOAD_RETRY_MAX_MS)
+}
+
+fn download_failure_priority(kind: DownloadErrorKind) -> u8 {
+    match kind {
+        DownloadErrorKind::Integrity => 3,
+        DownloadErrorKind::Auth => 2,
+        DownloadErrorKind::Transient => 1,
+    }
+}
+
+fn merge_download_failure(
+    current: Option<(DownloadErrorKind, String)>,
+    kind: DownloadErrorKind,
+    message: String,
+) -> (DownloadErrorKind, String) {
+    match current {
+        Some((old_kind, old_message))
+            if download_failure_priority(old_kind) >= download_failure_priority(kind) =>
+        {
+            (old_kind, old_message)
+        }
+        _ => (kind, message),
+    }
 }
 
 enum LoopOutcome {
@@ -432,6 +473,7 @@ impl Supervisor {
             tls_root,
             executor,
             downloads: HashMap::new(),
+            download_retries: HashMap::new(),
             progress_pending: BTreeMap::new(),
             progress_seq: HashMap::new(),
             last_progress_flush_ms: 0,
@@ -950,6 +992,7 @@ impl Supervisor {
             }
         }
         frames.extend(self.take_progress_frames(now));
+        frames.extend(self.download_retry_frames(now));
         for frame in frames {
             if sender.send(&frame).await.is_err() {
                 break;
@@ -1762,6 +1805,17 @@ impl Supervisor {
     }
 
     fn start_downloads(&mut self, grant: DownloadGrant) -> Result<(), String> {
+        let key = (grant.backend_id.clone(), grant.revision);
+        if self
+            .downloads
+            .get(&key)
+            .is_some_and(|tracker| tracker.pending > 0)
+        {
+            // Reconnect re-offers the active backend and triggers another
+            // download.grant while the previous workers are still running.
+            // Never start a second writer for the same .part files.
+            return Ok(());
+        }
         if self
             .backend
             .record(&grant.backend_id, grant.revision)
@@ -1775,16 +1829,30 @@ impl Supervisor {
         if manifest.backend_id != grant.backend_id {
             return Err("download grant backend_id mismatch".to_owned());
         }
-        let staging = self.backend.staging_dir(grant.revision);
-        let tracker = self
-            .downloads
-            .entry((grant.backend_id.clone(), grant.revision))
-            .or_default();
-        if tracker.pending == 0 {
-            tracker.downloaded.clear();
+        if grant.artifacts.is_empty() {
+            return Ok(());
         }
-        tracker.pending += grant.artifacts.len();
-        for item in grant.artifacts {
+        let staging = self.backend.staging_dir(grant.revision);
+        {
+            let tracker = self.downloads.entry(key.clone()).or_default();
+            tracker.downloaded.clear();
+            tracker.failure = None;
+            tracker.pending = grant.artifacts.len();
+        }
+        if let Some(state) = self.download_retries.get_mut(&key) {
+            state.next_at_ms = None;
+        }
+        let mut planned: Vec<(
+            String,
+            String,
+            String,
+            u64,
+            std::path::PathBuf,
+            std::path::PathBuf,
+            String,
+            String,
+        )> = Vec::new();
+        for item in &grant.artifacts {
             let artifact = manifest
                 .artifact(&item.role, &item.name)
                 .ok_or("grant artifact is not in the signed manifest")?
@@ -1802,28 +1870,55 @@ impl Supervisor {
             let mut part_os = final_path.as_os_str().to_os_string();
             part_os.push(".part");
             let part = std::path::PathBuf::from(part_os);
+            planned.push((
+                item.url.clone(),
+                item.token.clone(),
+                artifact.digest,
+                artifact.size,
+                part,
+                final_path,
+                artifact.role,
+                artifact.name,
+            ));
+        }
+        let _ = manifest;
+        for (url, token, digest, size, part, final_path, role, name) in planned {
             let tx = self.worker_tx.clone();
             let client = self.http.clone();
-            let token = SecretString::new(item.token);
-            let url = item.url;
-            let digest = artifact.digest;
-            let size = artifact.size;
-            let backend_id = grant.backend_id.clone();
-            let revision = grant.revision;
-            let role = artifact.role.clone();
-            let name = artifact.name.clone();
+            let token = SecretString::new(token);
+            let backend_id = key.0.clone();
+            let revision = key.1;
             tokio::spawn(async move {
                 let started = std::time::Instant::now();
-                let result = match fetch_artifact(&client, &url, &token, &part, &digest, size).await
+                let existing_ok = if tokio::fs::metadata(&final_path)
+                    .await
+                    .is_ok_and(|meta| meta.len() == size)
                 {
-                    Ok(outcome) => match tokio::fs::rename(&part, &final_path).await {
-                        Ok(()) => Ok(outcome.bytes),
-                        Err(error) => Err((
-                            DownloadErrorKind::Transient,
-                            format!("install artifact: {error}"),
-                        )),
-                    },
-                    Err(error) => Err((error.kind, error.message)),
+                    let hash_path = final_path.clone();
+                    let expected = digest.clone();
+                    matches!(
+                        tokio::task::spawn_blocking(move || crate::backend::sha256_file(&hash_path))
+                            .await,
+                        Ok(Ok((actual, bytes))) if actual == expected && bytes == size
+                    )
+                } else {
+                    false
+                };
+                let result = if existing_ok {
+                    let _ = tokio::fs::remove_file(&part).await;
+                    Ok(size)
+                } else {
+                    let _ = tokio::fs::remove_file(&final_path).await;
+                    match fetch_artifact(&client, &url, &token, &part, &digest, size).await {
+                        Ok(outcome) => match tokio::fs::rename(&part, &final_path).await {
+                            Ok(()) => Ok(outcome.bytes),
+                            Err(error) => Err((
+                                DownloadErrorKind::Transient,
+                                format!("install artifact: {error}"),
+                            )),
+                        },
+                        Err(error) => Err((error.kind, error.message)),
+                    }
                 };
                 let _ = tx.send(WorkerEvent::Download {
                     backend_id,
@@ -2790,6 +2885,126 @@ impl Supervisor {
         }
     }
 
+    fn finish_download_batch(
+        &mut self,
+        backend_id: &str,
+        revision: u64,
+        downloaded: Vec<DownloadedArtifact>,
+        failure: Option<(DownloadErrorKind, String)>,
+        now: i64,
+    ) -> Vec<Frame> {
+        let key = (backend_id.to_owned(), revision);
+        let Some((kind, message)) = failure else {
+            self.download_retries.remove(&key);
+            eprintln!(
+                "backend artifacts downloaded: {backend_id}:{revision} ({} files)",
+                downloaded.len()
+            );
+            return vec![response(
+                FrameKind::BackendAccept,
+                now,
+                &json!({
+                    "backend_id": backend_id,
+                    "revision": revision,
+                    "missing": [],
+                    "downloaded": downloaded
+                }),
+            )];
+        };
+        let state = self.download_retries.entry(key.clone()).or_default();
+        state.attempts = state.attempts.saturating_add(1);
+        if kind == DownloadErrorKind::Integrity {
+            state.integrity_failures = state.integrity_failures.saturating_add(1);
+            if state.integrity_failures >= DOWNLOAD_INTEGRITY_RETRY_LIMIT {
+                self.download_retries.remove(&key);
+                let _ = self.backend.discard_staging(backend_id, revision);
+                eprintln!(
+                    "backend download rejected after {} integrity failures: {backend_id}:{revision}: {message}",
+                    DOWNLOAD_INTEGRITY_RETRY_LIMIT
+                );
+                return vec![response(
+                    FrameKind::BackendReject,
+                    now,
+                    &json!({
+                        "backend_id": backend_id,
+                        "revision": revision,
+                        "reason": message
+                    }),
+                )];
+            }
+        }
+        let attempts = state.attempts;
+        let delay = download_retry_delay_ms(attempts);
+        state.next_at_ms = Some(now.saturating_add(delay));
+        eprintln!(
+            "backend download retry scheduled in {delay} ms for {backend_id}:{revision} (attempt {attempts}): {message}"
+        );
+        Vec::new()
+    }
+
+    fn backend_accept_missing_frame(
+        &self,
+        backend_id: &str,
+        revision: u64,
+        now: i64,
+    ) -> Option<Frame> {
+        let manifest = self
+            .backend
+            .manifest_staged(revision, &self.scheduler_pub)
+            .ok()?;
+        if manifest.backend_id != backend_id {
+            return None;
+        }
+        let missing: Vec<String> = manifest
+            .artifacts
+            .iter()
+            .filter(|artifact| artifact.transport != "inline")
+            .map(|artifact| format!("{}:{}", artifact.role, artifact.name))
+            .collect();
+        if missing.is_empty() {
+            return None;
+        }
+        Some(response(
+            FrameKind::BackendAccept,
+            now,
+            &json!({
+                "backend_id": backend_id,
+                "revision": revision,
+                "missing": missing,
+                "downloaded": []
+            }),
+        ))
+    }
+
+    fn download_retry_frames(&mut self, now: i64) -> Vec<Frame> {
+        let due: Vec<(String, u64)> = self
+            .download_retries
+            .iter()
+            .filter(|(key, state)| {
+                state.next_at_ms.is_some_and(|at| at <= now)
+                    && !self
+                        .downloads
+                        .get(*key)
+                        .is_some_and(|tracker| tracker.pending > 0)
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        let mut frames = Vec::new();
+        for key in due {
+            if let Some(state) = self.download_retries.get_mut(&key) {
+                state.next_at_ms = None;
+            }
+            match self.backend_accept_missing_frame(&key.0, key.1, now) {
+                Some(frame) => frames.push(frame),
+                None => eprintln!(
+                    "backend download retry skipped (no staged manifest): {}:{}",
+                    key.0, key.1
+                ),
+            }
+        }
+        frames
+    }
+
     async fn handle_worker(&mut self, event: WorkerEvent) -> Vec<Frame> {
         let now = now_ms();
         match event {
@@ -2802,9 +3017,11 @@ impl Supervisor {
                 result,
             } => {
                 let key = (backend_id.clone(), revision);
-                match result {
+                let outcome: Option<(
+                    Vec<DownloadedArtifact>,
+                    Option<(DownloadErrorKind, String)>,
+                )> = match result {
                     Ok(bytes) => {
-                        let mut completed: Option<Vec<DownloadedArtifact>> = None;
                         if let Some(tracker) = self.downloads.get_mut(&key) {
                             tracker.pending = tracker.pending.saturating_sub(1);
                             tracker.downloaded.push(DownloadedArtifact {
@@ -2814,40 +3031,45 @@ impl Supervisor {
                                 ms: elapsed_ms,
                             });
                             if tracker.pending == 0 {
-                                completed = Some(tracker.downloaded.clone());
+                                Some((tracker.downloaded.clone(), tracker.failure.take()))
+                            } else {
+                                None
                             }
+                        } else {
+                            None
                         }
-                        if let Some(downloaded) = completed {
-                            self.downloads.remove(&key);
-                            return vec![response(
-                                FrameKind::BackendAccept,
-                                now,
-                                &json!({
-                                    "backend_id": backend_id,
-                                    "revision": revision,
-                                    "missing": [],
-                                    "downloaded": downloaded
-                                }),
-                            )];
-                        }
-                        Vec::new()
                     }
                     Err((kind, message)) => {
                         eprintln!("download {role}:{name} failed: {message}");
-                        self.downloads.remove(&key);
-                        if kind == DownloadErrorKind::Integrity {
-                            let _ = self.backend.discard_staging(&backend_id, revision);
-                            return vec![response(
-                                FrameKind::BackendReject,
-                                now,
-                                &json!({
-                                    "backend_id": backend_id, "revision": revision, "reason": message
-                                }),
-                            )];
+                        if let Some(tracker) = self.downloads.get_mut(&key) {
+                            tracker.pending = tracker.pending.saturating_sub(1);
+                            let merged =
+                                merge_download_failure(tracker.failure.take(), kind, message);
+                            tracker.failure = Some(merged);
+                            if tracker.pending == 0 {
+                                tracker
+                                    .failure
+                                    .take()
+                                    .map(|failure| (tracker.downloaded.clone(), Some(failure)))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
                         }
-                        Vec::new()
                     }
+                };
+                if let Some((downloaded, failure)) = outcome {
+                    self.downloads.remove(&key);
+                    return self.finish_download_batch(
+                        &backend_id,
+                        revision,
+                        downloaded,
+                        failure,
+                        now,
+                    );
                 }
+                Vec::new()
             }
             WorkerEvent::TaskStarted { task_id } => {
                 let _ = self.tasks.set_state(&task_id, "running", now, None);
@@ -4852,5 +5074,202 @@ mod tests {
         assert_eq!(statuses[0].body["offer_id"], "up_bbbbbbbbbbbbbbbbbbbbbbbb");
         assert_eq!(statuses[0].body["state"], "staged");
         assert!(sup.update_draining);
+    }
+
+    fn https_manifest(seed: &str) -> Value {
+        let entries = [
+            ("rungvx", "rungvx.exe", b"runner".as_slice()),
+            ("image", "image.tar", b"image".as_slice()),
+            ("workload", "freehand-mbt.exe", b"workload".as_slice()),
+        ];
+        let artifacts: Vec<Artifact> = entries
+            .iter()
+            .map(|(role, name, data)| Artifact {
+                role: (*role).into(),
+                name: (*name).into(),
+                digest: format!("sha256:{}", hex::encode(Sha256::digest(data))),
+                size: data.len() as u64,
+                transport: "https".into(),
+                meta: None,
+            })
+            .collect();
+        let mut manifest = Manifest {
+            v: 1,
+            backend_id: "gvx-https".into(),
+            revision: 2,
+            kind: "gvx".into(),
+            created: 1,
+            expires_at: 9_999_999_999_999,
+            retired: false,
+            artifacts,
+            model: ModelConfig {
+                api_base: "https://model.example".into(),
+                model: "m".into(),
+                provider: "p".into(),
+                params: json!({}),
+                api_key_env: "MODEL_KEY".into(),
+            },
+            sig: String::new(),
+        };
+        let unsigned = manifest.signed_unsigned_json().unwrap();
+        manifest.sig = sign_bytes(seed, unsigned.as_bytes()).unwrap();
+        serde_json::to_value(manifest).unwrap()
+    }
+
+    async fn https_fixture() -> (tempfile::TempDir, Supervisor, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::new(dir.path());
+        paths.ensure_layout().unwrap();
+        let sched_seed = hex::encode([7u8; 32]);
+        let sched_pub = signing_public_key_hex(&sched_seed).unwrap();
+        let manifest_value = https_manifest(&sched_seed);
+        {
+            let mut store = BackendStore::open(&paths).unwrap();
+            store.receive_offer(&manifest_value, &sched_pub).unwrap();
+        }
+        let mut sup = Supervisor::open_with_options(
+            paths,
+            NodeOptions {
+                extra_root_der: None,
+                executor: None,
+                ..NodeOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        sup.scheduler_pub = sched_pub;
+        (dir, sup, sched_seed)
+    }
+
+    fn https_grant(manifest: &Manifest) -> DownloadGrant {
+        DownloadGrant {
+            backend_id: manifest.backend_id.clone(),
+            revision: manifest.revision,
+            artifacts: manifest
+                .artifacts
+                .iter()
+                .map(|artifact| ArtifactGrant {
+                    role: artifact.role.clone(),
+                    name: artifact.name.clone(),
+                    url: "https://127.0.0.1:1/artifact".into(),
+                    token: "token".into(),
+                    expires_at: i64::MAX,
+                    digest: artifact.digest.clone(),
+                    size: artifact.size,
+                })
+                .collect(),
+        }
+    }
+
+    #[tokio::test]
+    async fn duplicate_download_grant_does_not_spawn_second_wave() {
+        let (_dir, mut sup, sched_seed) = https_fixture().await;
+        let manifest: Manifest = serde_json::from_value(https_manifest(&sched_seed)).unwrap();
+        let grant = https_grant(&manifest);
+        let key = ("gvx-https".to_owned(), 2);
+        sup.start_downloads(grant.clone()).unwrap();
+        assert_eq!(sup.downloads.get(&key).unwrap().pending, 3);
+        sup.start_downloads(grant).unwrap();
+        assert_eq!(sup.downloads.get(&key).unwrap().pending, 3);
+    }
+
+    #[tokio::test]
+    async fn download_failure_retries_with_backoff_and_success_clears_retry() {
+        let (_dir, mut sup, sched_seed) = https_fixture().await;
+        let manifest: Manifest = serde_json::from_value(https_manifest(&sched_seed)).unwrap();
+        let key = ("gvx-https".to_owned(), 2);
+        let frames = sup.finish_download_batch(
+            "gvx-https",
+            2,
+            Vec::new(),
+            Some((DownloadErrorKind::Transient, "nginx 502".into())),
+            1_000,
+        );
+        assert!(frames.is_empty());
+        let state = sup.download_retries.get(&key).unwrap();
+        assert_eq!(state.attempts, 1);
+        assert_eq!(state.next_at_ms, Some(3_000));
+        assert!(sup.backend.manifest_staged(2, &sup.scheduler_pub).is_ok());
+        assert!(sup.download_retry_frames(2_999).is_empty());
+        let retry = sup.download_retry_frames(3_000);
+        assert_eq!(retry.len(), 1);
+        assert_eq!(retry[0].frame_kind(), Some(FrameKind::BackendAccept));
+        assert_eq!(retry[0].body["missing"].as_array().unwrap().len(), 3);
+        assert!(sup.download_retries.get(&key).unwrap().next_at_ms.is_none());
+
+        let downloaded: Vec<DownloadedArtifact> = manifest
+            .artifacts
+            .iter()
+            .map(|artifact| DownloadedArtifact {
+                role: artifact.role.clone(),
+                name: artifact.name.clone(),
+                bytes: artifact.size,
+                ms: 1,
+            })
+            .collect();
+        let frames = sup.finish_download_batch("gvx-https", 2, downloaded, None, 4_000);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].frame_kind(), Some(FrameKind::BackendAccept));
+        assert_eq!(frames[0].body["downloaded"].as_array().unwrap().len(), 3);
+        assert!(!sup.download_retries.contains_key(&key));
+    }
+
+    #[tokio::test]
+    async fn repeated_integrity_failures_stop_after_limit_and_reject() {
+        let (_dir, mut sup, _sched_seed) = https_fixture().await;
+        let key = ("gvx-https".to_owned(), 2);
+        for attempt in 1..=2u32 {
+            let frames = sup.finish_download_batch(
+                "gvx-https",
+                2,
+                Vec::new(),
+                Some((
+                    DownloadErrorKind::Integrity,
+                    "downloaded artifact failed digest verification".into(),
+                )),
+                1_000 * i64::from(attempt),
+            );
+            assert!(frames.is_empty());
+            assert_eq!(sup.download_retries.get(&key).unwrap().attempts, attempt);
+            assert!(sup.backend.manifest_staged(2, &sup.scheduler_pub).is_ok());
+        }
+        let frames = sup.finish_download_batch(
+            "gvx-https",
+            2,
+            Vec::new(),
+            Some((
+                DownloadErrorKind::Integrity,
+                "downloaded artifact failed digest verification".into(),
+            )),
+            5_000,
+        );
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].frame_kind(), Some(FrameKind::BackendReject));
+        assert!(!sup.download_retries.contains_key(&key));
+        assert!(sup.backend.manifest_staged(2, &sup.scheduler_pub).is_err());
+    }
+
+    #[test]
+    fn download_failure_priority_and_backoff_are_bounded() {
+        assert_eq!(
+            merge_download_failure(
+                Some((DownloadErrorKind::Integrity, "bad digest".into())),
+                DownloadErrorKind::Transient,
+                "path missing".into(),
+            ),
+            (DownloadErrorKind::Integrity, "bad digest".to_owned())
+        );
+        assert_eq!(
+            merge_download_failure(
+                Some((DownloadErrorKind::Transient, "502".into())),
+                DownloadErrorKind::Auth,
+                "401".into(),
+            ),
+            (DownloadErrorKind::Auth, "401".to_owned())
+        );
+        assert_eq!(download_retry_delay_ms(1), 2_000);
+        assert_eq!(download_retry_delay_ms(2), 4_000);
+        assert_eq!(download_retry_delay_ms(3), 8_000);
+        assert_eq!(download_retry_delay_ms(10), 30_000);
     }
 }

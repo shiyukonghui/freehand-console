@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 
+const ARTIFACT_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DownloadErrorKind {
     Transient,
@@ -155,9 +157,9 @@ pub async fn fetch_artifact_with_progress<F: FnMut(u64)>(
     if offset > 0 {
         request = request.header(RANGE.as_str(), format!("bytes={offset}-"));
     }
-    let response = request
-        .send()
+    let response = tokio::time::timeout(ARTIFACT_IDLE_TIMEOUT, request.send())
         .await
+        .map_err(|_| DownloadError::transient("artifact request timed out"))?
         .map_err(|error| DownloadError::transient(format!("artifact request failed: {error}")))?;
     let status = response.status();
     let mut restarted = false;
@@ -222,7 +224,13 @@ pub async fn fetch_artifact_with_progress<F: FnMut(u64)>(
     let mut written = offset;
     on_progress(written);
     let mut stream = response.bytes_stream();
-    while let Some(chunk) = stream.next().await {
+    loop {
+        let next_chunk = tokio::time::timeout(ARTIFACT_IDLE_TIMEOUT, stream.next())
+            .await
+            .map_err(|_| DownloadError::transient("artifact stream interrupted: idle timeout"))?;
+        let Some(chunk) = next_chunk else {
+            break;
+        };
         let chunk = chunk.map_err(|error| {
             DownloadError::transient(format!("artifact stream interrupted: {error}"))
         })?;
