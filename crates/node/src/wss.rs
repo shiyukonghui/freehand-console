@@ -199,20 +199,32 @@ pub struct Handshake {
     pub ack_mid: String,
 }
 
+/// Hello with the default self-update policy enabled. `caps` carries
+/// "update" only when the node explicitly allows automatic updates.
 pub fn hello_for(node_id: &str) -> Hello {
+    hello_for_with_update(node_id, true)
+}
+
+pub fn hello_for_with_update(node_id: &str, self_update: bool) -> Hello {
     let mut nonce = [0u8; 16];
     getrandom::fill(&mut nonce).expect("operating system CSPRNG");
+    let mut caps = vec![
+        "gvx".to_owned(),
+        "sha256".into(),
+        "chunked".into(),
+        "load".into(),
+        "scale".into(),
+    ];
+    if self_update {
+        caps.push("update".into());
+    }
     Hello {
         v: VERSION,
         node_id: node_id.to_owned(),
-        caps: vec![
-            "gvx".into(),
-            "sha256".into(),
-            "chunked".into(),
-            "load".into(),
-            "scale".into(),
-        ],
+        caps,
         client_nonce: hex::encode(nonce),
+        version: fh_protocol::version::build_version().to_owned(),
+        target: fh_protocol::version::build_target().to_owned(),
     }
 }
 
@@ -234,8 +246,19 @@ pub async fn handshake_with_root(
     now_ms: i64,
     extra_root_der: Option<&[u8]>,
 ) -> Result<Handshake, String> {
+    handshake_with_root_and_update(url, api_key, node_id, now_ms, extra_root_der, true).await
+}
+
+pub async fn handshake_with_root_and_update(
+    url: &str,
+    api_key: &SecretString,
+    node_id: &str,
+    now_ms: i64,
+    extra_root_der: Option<&[u8]>,
+    self_update: bool,
+) -> Result<Handshake, String> {
     let mut connection = WsConnection::connect_with_root(url, api_key, extra_root_der).await?;
-    let hello = hello_for(node_id);
+    let hello = hello_for_with_update(node_id, self_update);
     let hello_frame = Frame::new(
         FrameKind::Hello,
         fresh_mid(),
@@ -318,7 +341,15 @@ mod tests {
         let b = hello_for("node");
         assert_eq!(a.v, 1);
         assert_eq!(a.node_id, "node");
-        assert_eq!(a.caps, vec!["gvx", "sha256", "chunked", "load", "scale"]);
+        assert_eq!(
+            a.caps,
+            vec!["gvx", "sha256", "chunked", "load", "scale", "update"]
+        );
+        assert_eq!(a.version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(a.target, fh_protocol::version::build_target());
+        let without = hello_for_with_update("node", false);
+        assert!(!without.caps.iter().any(|c| c == "update"));
+        assert_eq!(without.version, a.version);
         assert!(!a.client_nonce.is_empty());
         assert_ne!(a.client_nonce, b.client_nonce);
     }

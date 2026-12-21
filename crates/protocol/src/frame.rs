@@ -56,6 +56,9 @@ pub enum FrameKind {
     LoadUpdate,
     ScaleCommand,
     ScaleAck,
+    UpdateOffer,
+    UpdateWithdraw,
+    UpdateStatus,
 }
 
 impl FrameKind {
@@ -105,6 +108,9 @@ impl FrameKind {
         Self::LoadUpdate,
         Self::ScaleCommand,
         Self::ScaleAck,
+        Self::UpdateOffer,
+        Self::UpdateWithdraw,
+        Self::UpdateStatus,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -154,6 +160,9 @@ impl FrameKind {
             Self::LoadUpdate => "load.update",
             Self::ScaleCommand => "scale.command",
             Self::ScaleAck => "scale.ack",
+            Self::UpdateOffer => "update.offer",
+            Self::UpdateWithdraw => "update.withdraw",
+            Self::UpdateStatus => "update.status",
         }
     }
 

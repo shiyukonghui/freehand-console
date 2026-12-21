@@ -17,6 +17,8 @@ pub const OVERVIEW: &str = r#"fh-console - FreeHand 通讯器命令行
   run                                在前台运行通讯器节点
   run --config <file>                按配置文件一次性完成引导并前台运行节点
   run --tls-root-der <path>          手动配置流程下追加私有 CA 根证书
+  run --no-self-update               禁用自动更新协议、下载预检与交接（适合 systemd/服务托管）
+  --version                          输出通讯器版本（fh-console <版本>）
   status [--json]                    查看节点连接、租约和汇总状态
   backends [--json]                  查看后端 revision 状态
   executors [--json]                 查看受管执行槽
@@ -41,6 +43,7 @@ pub const OVERVIEW: &str = r#"fh-console - FreeHand 通讯器命令行
   2  用法错误
   3  配置、信任或状态尚未就绪
   4  运行时错误（锁冲突、认证失败、节点异常等）
+  75 已启动更新辅助程序，当前进程退出等待替换重启
 
 提示:
   使用 fh-console help <命令> 查看该命令的参数、行为和示例。
@@ -162,11 +165,14 @@ pub const RUN: &str = r#"在前台运行通讯器节点
   fh-console run
   fh-console run --tls-root-der <path>
   fh-console run --config <file>
+  fh-console run --no-self-update
 
 参数:
   --config <file>         配置文件启动：按配置文件一次性完成运行目录引导、节点 ID 写入/核对、
                           连接配置保存、根证书加载、握手校验/公钥固定，然后在前台运行节点
   --tls-root-der <path>   手动流程下追加一个私有 CA 根证书（PEM 或 DER）；不关闭证书链或主机名校验
+  --no-self-update        不声明 update 能力，完全禁用更新协议、下载预检与交接；由 systemd 或 Windows
+                          服务等会自动拉起进程的托管方式启动时应使用，避免辅助程序与服务管理器争抢进程
   --config 与 --tls-root-der 互斥（配置内已有 tls_root_ca_file 字段）。
 
 手动流程前置条件（无 --config）:
@@ -197,6 +203,8 @@ pub const RUN: &str = r#"在前台运行通讯器节点
   - 断线后自动退避重连；退避期间完成的在跑任务会先写入持久 outbox，
     重连后按原 mid/ts/body 加 resent:true 重发，直到收到 task.ack/task.reject。
   - 持续更新运行目录下的 status.json（供 status/backends/executors/tasks/plans 读取）。
+  - 默认声明 update 能力：收到已验签的更新报价后下载、校验 SHA-256 并预检 --version；
+    预检通过后排空当前任务，结束后交由更新辅助程序替换自身并重启，失败自动回滚并暂停该版本重试。
   - 日志和错误输出到标准错误。
 
 停止:
@@ -208,6 +216,7 @@ pub const RUN: &str = r#"在前台运行通讯器节点
   2  未知参数、缺少参数值或 --config 与 --tls-root-der 同时使用
   3  配置无效/缺失、根证书读取失败、未固定公钥、握手失败或信任/指纹不匹配
   4  认证失败、运行目录被占用、节点异常停止等运行时错误
+  75 已为更新交接启动辅助程序（原进程退出，由辅助程序替换并拉起新进程）
 "#;
 
 pub const STATUS: &str = r#"查看节点运行状态摘要
@@ -222,7 +231,7 @@ pub const STATUS: &str = r#"查看节点运行状态摘要
   - 只读取运行目录中的 status.json，不连接调度器、不修改节点。
   - 普通输出包含节点 ID/进程号、连接状态、active 后端 revision、租约到期时间、
     执行槽/任务/计划/待确认 outbox 数量、宿主机负载（CPU/内存使用率，未采样时显示
-    unavailable）以及最近错误。
+    unavailable）、自动更新摘要（可用版本/状态/进度/失败码）以及最近错误。
   - 快照缺失或心跳超过 10 秒视为节点未运行或快照过期，返回退出码 3。
 
 示例:

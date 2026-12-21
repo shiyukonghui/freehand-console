@@ -29,6 +29,7 @@ pub struct StatusSnapshot {
     pub plans: Vec<PlanSnapshot>,
     #[serde(default)]
     pub load: Option<LoadSnapshot>,
+    pub update: UpdateSnapshot,
     #[serde(default)]
     pub pending_outbox: usize,
     #[serde(default)]
@@ -52,8 +53,32 @@ impl StatusSnapshot {
             tasks: Vec::new(),
             plans: Vec::new(),
             load: None,
+            update: UpdateSnapshot::default(),
             pending_outbox: 0,
             last_error: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateSnapshot {
+    pub available_version: String,
+    /// idle | downloading | staged | draining | restarting | failed
+    pub state: String,
+    pub bytes_downloaded: u64,
+    pub size_bytes: u64,
+    pub reason: String,
+}
+
+impl Default for UpdateSnapshot {
+    fn default() -> Self {
+        Self {
+            available_version: String::new(),
+            state: "idle".to_owned(),
+            bytes_downloaded: 0,
+            size_bytes: 0,
+            reason: String::new(),
         }
     }
 }
@@ -240,8 +265,10 @@ mod tests {
         write_snapshot(&paths, &snapshot).unwrap();
         let loaded = read_snapshot(&paths).unwrap().unwrap();
         assert_eq!(loaded.load, snapshot.load);
-        let legacy = r#"{"schema":1,"node_id":"n_1","pid":1,"started_at_ms":1,"heartbeat_ms":1,"connection":{"state":"connected"}}"#;
+        let legacy = r#"{"schema":1,"node_id":"n_1","pid":1,"started_at_ms":1,"heartbeat_ms":1,"connection":{"state":"connected"},"update":{"available_version":"","state":"idle","bytes_downloaded":0,"size_bytes":0,"reason":""}}"#;
         let parsed: StatusSnapshot = serde_json::from_str(legacy).unwrap();
         assert_eq!(parsed.load, None);
+        let missing_update = r#"{"schema":1,"node_id":"n_1","pid":1,"started_at_ms":1,"heartbeat_ms":1,"connection":{"state":"connected"}}"#;
+        assert!(serde_json::from_str::<StatusSnapshot>(missing_update).is_err());
     }
 }

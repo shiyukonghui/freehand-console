@@ -272,7 +272,7 @@
 
 | 方向 | type | body 字段（严格结构） | 当前行为 |
 |---|---|---|---|
-| C→S | `hello` | `{v:1, node_id, caps:["gvx","sha256","chunked","load","scale"], client_nonce}` | 连接后首帧；`node_id=n_<24hex>` 持久化；`client_nonce` 16 随机字节 hex；`load`/`scale` 声明负载上报与扩容指令能力 |
+| C→S | `hello` | `{v:1, node_id, caps, client_nonce, version, target}` | 连接后首帧；`node_id=n_<24hex>` 持久化；`client_nonce` 16 随机字节 hex；`version` 为编译期 `CARGO_PKG_VERSION`，`target` 为 `windows-x86_64` 或 `linux-x86_64`（**必填**，缺失/非法直接拒绝握手）；`caps` 基础项为 `gvx,sha256,chunked,load,scale`，允许自动更新时追加 `update`（`run --no-self-update` 不声明） |
 | S→C | `hello_ack` | `{session_id, conn_id, scheduler_pub, task_pub, model?, backend_policy?, server_ts}` | 握手应答；pub key 必须为合法 32 字节 Ed25519 hex；`session_id/conn_id` 非空；`model/backend_policy` 可省略；`server_ts` 必填但运行时不使用；帧新鲜度需通过 |
 | C→S | `trust.pin` | `{scheduler_fp, task_fp}` | 每次握手校验固定公钥一致后发送；不等 ack |
 | S→C | `model.profile` | `{model}` | 当前忽略（不解析/不生效） |
@@ -501,7 +501,7 @@ rungvx run -image <revision>/artifacts/images/<image-name>
 
 ### 3.6 负载检测与扩容协议（`load.update` / `scale.command` / `scale.ack`）
 
-**能力声明与兼容**：`hello.caps` 为 `["gvx","sha256","chunked","load","scale"]`。调度器只在节点已 trust 且 `caps` 包含 `"scale"` 时才发送 `scale.command`；旧通讯器不会收到该帧，旧调度器对未知的 `load.update` 落入忽略日志分支。
+**能力声明与兼容**：`hello.caps` 为 `["gvx","sha256","chunked","load","scale"]`，允许自动更新时追加 `"update"`（见 §3.7）。调度器只在节点已 trust 且 `caps` 包含 `"scale"` 时才发送 `scale.command`；旧通讯器不会收到该帧，旧调度器对未知的 `load.update` 落入忽略日志分支。
 
 **负载指标口径（宿主机整体，整数百分比 0..100，饱和/截断到范围）**：
 
@@ -533,6 +533,18 @@ body 严格结构 `{command_id, backend_id, revision, target_slots, max_slots, r
 - **持久化与对账**：调度器维护 `scheduler_node_scale` desired 表（`target_slots/max_slots/source`）与 `scheduler_scale_commands`（`command_id/node_id/.../status/result`）；节点首次上报容量、或 active revision 的 `total < desired.target_slots` 且无活动指令时，排队一条 `reason:"reconcile"` 指令恢复 console 重启/重连后丢失的内存目标。连接断开时把 `sent` 重置为 `pending`，重连后重发。
 
 **`scale.ack`（C→S）**：`{command_id, backend_id, revision, status:"applied"|"rejected", target_slots, max_slots, reason?}`；`applied` 时省略 `reason`，`rejected` 时 `reason` 为 `invalid_scale_command` / `revision_mismatch` / `scale_limit_exceeded` 或存储错误字符串。不签名、不写 outbox、不要求应答；调度器按 `command_id + node_id` 更新指令状态与结果。
+
+### 3.7 通讯器远程自动更新（`update.offer` / `update.withdraw` / `update.status`）
+
+**破坏性 v1 握手升级**：`hello.version` 与 `hello.target` 为必填非空字段，不保留缺省值、旧格式分支或 v2 双版本握手。调度器严格校验 `version` 为无前导零/无后缀的 `MAJOR.MINOR.PATCH`（各段 0..i64::MAX）且 `target` 受支持；缺失或非法直接拒绝握手、不发送任何业务帧。调度器与通讯器必须配套部署。`hello.caps` 含 `"update"` 只表示节点允许自动更新，`fh-console run --no-self-update` 完全禁用更新协议、下载预检与交接；未声明 `update` 的已握手节点既不接收也不发送任何 `update.*` 帧。
+
+- **`update.offer`（S→C，控制帧必须验签）**：`{offer_id, version, target, artifact_id, url, token, digest, size, expires_at, sig}`。签名域为 `update.offer|{mid}|{ts}|canonical_json(body 去掉 sig)`，验签公钥为 `scheduler_pub`。`token` 是下载能力令牌，只放在下载请求的 `Authorization: Bearer` 头；Rust 结构体 `Debug` 脱敏，不写日志、快照或本地状态。节点启动下载前校验帧新鲜度、签名、`target` 与自身一致、`version` 严格高于当前运行版本、`size` 不超过 256 MiB、`https://` URL（不含内嵌凭据）、`sha256:<64hex>` 摘要及未过期；失败或命中本地失败抑制则忽略。
+- **`update.withdraw`（S→C，控制帧必须验签）**：`{version, artifact_id, reason, sig}`，签名域同控制格式。按版本与制品标识撤回，不依赖 `offer_id`；节点在 `downloading/staged/draining` 阶段删除暂存与 `.part` 并回报 `idle/withdrawn`；`restarting` 是提交点，此后不再响应撤回。
+- **`update.status`（C→S，不签名）**：`{offer_id, version, target, state, reason, bytes_downloaded}`，依赖已认证 WebSocket 会话与当前 `scheduler_node_updates.offer_id` 绑定。`state` 取 `downloading | staged | draining | restarting | failed | applied | idle`；`reason` 为稳定错误码（空串、`auth_expired`、`integrity_mismatch`、`install_dir_not_writable`、`apply_failed`、`version_mismatch`、`staging_failed`、`precheck_failed`、`withdrawn`、`version_deleted`、`superseded`、`download_retry`），不传自由文本或令牌。进度按时间节流，不写 outbox，不要求 ack。
+- **选择与发布**：调度器对节点上报的 `version`/`target` 按语义版本选严格更高的最高版本，只使用 ready 且仍被版本库引用的包；每次新会话重新签发 `offer_id`，令牌 TTL 15 分钟。调度器在每个已信任且声明 `update` 的会话每次收到入站帧时核对目标（含每秒 `capacity.update`），发布后最迟约一秒下发新 offer；删除版本且节点尚未 `restarting` 时下发 `update.withdraw(version_deleted)`。`token` 过期/401 回报 `auth_expired`，调度器针对同一版本重签令牌。永久失败（摘要/大小不符、安装目录不可写、版本预检不符等）删除暂存并上报，调度器标记失败；启动失败回滚后由 `failed.json` 上报 `apply_failed` 或旧版本重新 `hello` 判定，进入 `suppressed`，不再自动报价直到出现更高版本（不同 artifact 的同版本重发视为新目标）。
+- **节点状态机**：`<runtime>/update/` 与后端目录分离，含 `state.json`、`staging/`（`.part` 与校验后包）、`plan.json`、`helper/`、`helper.log`、`started.json`、`failed.json`。合法流程 `idle → downloading → staged → draining → restarting → 进程退出`；启动清理过期 `.part`，当前版本等于目标版本时标记 applied。下载复用 HTTPS 校验、Range 续传与流式 SHA-256；临时失败退避重试；暂存后把新包复制到原 exe 目录临时文件、赋予执行权限并运行 `--version` 预检（输出必须含目标版本，临时文件始终删除）。预检通过才进入排空：`task.assign` 回 `no_capacity`、`capacity.update` 空 `slots`、停止扩容并上报 `draining`，等待本地 `accepted/running/finishing` 任务全部结束（不设强制超时、不取消任务；长任务期间可无限期推迟，离线时只暂存且重连收到有效新 offer 后才继续交接）。空闲后上报 `restarting`、关闭 WebSocket、释放 `NodeLock` 并以退出码 `75` 返回更新结果；outbox 由新进程重发，不等待清空。
+- **交接辅助程序**：CLI 把当前 exe 复制到 `update/helper/`，写只含计划 ID、父 PID、规范化原 exe 路径、暂存包路径、版本/摘要、原始参数、工作目录与超时的 `plan.json`（不含 apikey/环境变量/其他秘密，环境由辅助进程继承），启动隐藏内部命令 `__apply-update <plan>` 后原进程退出。辅助程序等待原进程退出并释放运行锁，备份原 exe、同目录临时复制并原子替换，使用原参数/工作目录/继承环境启动新进程；新进程取得运行锁并成功加载配置/连接信息后写 `started.json`（计划 ID、版本、PID）。超时内看到匹配标记且新进程存活即成功并清理备份与暂存；提前退出、标记不符或超时则终止新进程、恢复备份、重起旧 exe 并写 `failed.json`。辅助程序自身在替换瞬间被终止属系统故障，不承诺自动恢复，仅保留备份与日志。
+- **可观测性**：`status.json` 的 `StatusSnapshot` 必填 `update` 摘要（`available_version/state/bytes_downloaded/size_bytes/reason`）；`fh-console status` 展示，`fh-console --version` 输出 `fh-console <CARGO_PKG_VERSION>`。
 
 ## 4. 错误码与拒绝语义
 
@@ -620,7 +632,7 @@ trust_mismatch credential_leak plan_expired bad_remove_confirm
 8. **持久可靠性范围**：仅 `task.finished` 进 outbox；`task.cancelled`、`artifact.uploaded`、控制响应均不持久化、不重发。取消分支不扫描/脱敏 `partial_artifacts`。退避等待期间上传 worker 事件产生的 `artifact.uploaded` 帧会被忽略丢弃。
 9. **上传约束**：`upload.grant` 只在 `task.finished` 未确认时有效；上传不校验 `expires_at`，上传 URL 不校验内嵌 username/password，不重试、不聚合；`artifact.uploaded` 不带 `request_id`。上传票据的短 TTL、绑定字段等旧草案规则当前没有在 console 侧校验，只依赖调度器签发与 HTTPS 传输。
 10. **租约与清单有效期**：租约门控仅作用于新 `task.assign`；不阻塞激活、下载或运行中任务。`manifest.expires_at` 只存储/展示不强制过期；没有 `degraded`/`offline` 降级运行模式（无配置/无信任/连不上时分别是直接退出或退避重连）。
-11. **握手重绑定**：`hello` 只有 `{v,node_id,caps,client_nonce}`，没有 `session_id` 字段；`client_nonce` 不参与 `hello_ack` 回显/绑定；`hello_ack.server_ts`、`model`、`backend_policy` 在运行时不使用；`model.profile` 完全忽略。`trust.pin` 不进 outbox，发送失败只触发连接重建。
+11. **握手重绑定**：`hello` 为 `{v,node_id,caps,client_nonce,version,target}`，没有 `session_id` 字段；`client_nonce` 不参与 `hello_ack` 回显/绑定；`hello_ack.server_ts`、`model`、`backend_policy` 在运行时不使用；`model.profile` 完全忽略。`trust.pin` 不进 outbox，发送失败只触发连接重建。
 12. **密钥轮换**：无公钥合法轮换流程；固定公钥变化即 `trust_mismatch` 终止连接；`config set` 只有更换 scheduler URL 会清除 pin（同 URL 无法覆盖不同公钥）。
 13. **签名/规范化边界**：canonical JSON 拒绝浮点数；含浮点 `model.params` 或候选字段会导致验签失败；`task.assign` 外层签名使用 body.ts 而新鲜度用帧 ts（两者不必相等）；`ack` 字段出站恒为 null，当前实现不使用 `ack` 关联应答。
 14. **执行器形态**：只有逻辑槽与一次性 `rungvx run`；没有常驻沙箱、`SandboxState`、`state.json.bound_revision`、`sandbox.create/delete/start/stop` 消息，也不做沙箱健康探针/热升级。
@@ -639,7 +651,8 @@ trust_mismatch credential_leak plan_expired bad_remove_confirm
 | `crates/protocol/src/canonical.rs` | 规范化 JSON（排序键、无空白、仅整数） |
 | `crates/protocol/src/error.rs` | 24 个稳定 `RejectCode` 字符串 |
 | `crates/node/src/runtime.rs` | Supervisor 主循环、握手后启动帧、帧分发、任务状态机、模型候选尝试、取消、上传、本地扩缩与负载守卫、`load.update` 每 5 s 上报、`scale.command` 验签/应用/回执、outbox/去重 |
-| `crates/node/src/wss.rs` | WSS 连接、Bearer 头、hello/hello_ack 握手、ping/pong |
+| `crates/node/src/wss.rs` | WSS 连接、Bearer 头、hello/hello_ack 握手（version/target/update 能力）、ping/pong |
+| `crates/node/src/update.rs` | 更新状态存储、offer 校验、HTTPS 断点下载/摘要预检、可执行文件预检、交接辅助程序与 rollback |
 | `crates/node/src/trust.rs` / `bootstrap.rs` | 配置/指纹固定/`trust` 探测流程 |
 | `crates/node/src/backend.rs` | offer/commit/activate/retire/remove/effective/high_water/tombstone |
 | `crates/node/src/pool.rs` | 逻辑槽、容量统计、保底/排空、本地扩缩、`set_target_slots`（增删 ready / busy 转 draining）与 `shrink_idle` 保底 |

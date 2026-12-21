@@ -1,8 +1,8 @@
 use crate::backend::{BackendStore, artifact_paths};
 use crate::credentials::CredentialStore;
 use crate::driver::{
-    RunCapture, TASK_MAX_TURNS_DEFAULT, TASK_MAX_TURNS_LIMIT, TaskDriverConfig,
-    TaskModelOverride, TaskSpec,
+    RunCapture, TASK_MAX_TURNS_DEFAULT, TASK_MAX_TURNS_LIMIT, TaskDriverConfig, TaskModelOverride,
+    TaskSpec,
 };
 use crate::load::{LoadReading, LoadSampler};
 use crate::outbox::{Outbox, ProcessedInbound, RequestFence, body_hash, resent};
@@ -16,12 +16,14 @@ use crate::tasks::{
 };
 use crate::transfer::{DownloadErrorKind, build_client_with_root, fetch_artifact};
 use crate::trust::{load_connection, load_or_create_node_id, read_api_key, trusted_matches};
+use crate::update::{self, UpdateExit, UpdateStore, UpdateWorkerError};
 use crate::workspace::{
     PreparedWorkspace, WorkspaceSpec, cleanup_orphan_repos, cleanup_workspace, finalize_workspace,
     prepare_workspace,
 };
 use crate::wss::{self, Received, WsReceiver, WsSender};
 use fh_protocol::frame::{Frame, FrameKind, fresh_mid, validate_freshness};
+use fh_protocol::messages::UpdateOffer;
 use fh_protocol::messages::*;
 use fh_protocol::secret::SecretString;
 use fh_protocol::sign::{remove_confirm, verify_control_signature, verify_task_assign_signature};
@@ -133,15 +135,49 @@ enum WorkerEvent {
         digest: String,
         ok: bool,
     },
+    UpdateProgress {
+        offer_id: String,
+        artifact_id: String,
+        bytes_downloaded: u64,
+    },
+    UpdateFinished {
+        offer_id: String,
+        artifact_id: String,
+        result: Result<(), UpdateWorkerError>,
+    },
 }
 
 /// Programmatic options for embedding and tests. The default uses native TLS
 /// roots and the real one-shot rungvx executor; extra roots only add trusted
 /// anchors and never disable verification.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct NodeOptions {
     pub extra_root_der: Option<Vec<u8>>,
     pub executor: Option<Arc<dyn TaskExecutor>>,
+    /// Whether the node advertises the "update" capability and processes
+    /// update.* frames. `run --no-self-update` sets this to false.
+    pub self_update: bool,
+    /// Injectable update preparation hook for state-machine tests. When set,
+    /// it replaces real download + executable preflight.
+    pub update_preparer:
+        Option<Arc<dyn Fn(&UpdateOffer) -> Result<(), UpdateWorkerError> + Send + Sync>>,
+}
+
+impl Default for NodeOptions {
+    fn default() -> Self {
+        Self {
+            extra_root_der: None,
+            executor: None,
+            self_update: true,
+            update_preparer: None,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum RunOutcome {
+    Stopped,
+    Update(UpdateExit),
 }
 
 pub trait TaskExecutor: Send + Sync {
@@ -168,25 +204,26 @@ impl TaskExecutor for RealTaskExecutor {
     }
 }
 
-pub async fn run_node(paths: RuntimePaths) -> Result<(), String> {
+pub async fn run_node(paths: RuntimePaths) -> Result<RunOutcome, String> {
     run_node_with_options(paths, NodeOptions::default()).await
 }
 
 pub async fn run_node_with_options(
     paths: RuntimePaths,
     options: NodeOptions,
-) -> Result<(), String> {
+) -> Result<RunOutcome, String> {
     let lock = NodeLock::acquire(&paths)?;
     run_node_with_options_locked(paths, options, lock).await
 }
 
 /// Run the supervisor while the caller keeps the runtime lock alive across
-/// bootstrap and run, avoiding a release/reacquire race or self-lock.
+/// bootstrap and run, avoiding a release/reacquire race or self-lock. The lock
+/// is dropped before this function returns the outcome to the caller.
 pub async fn run_node_with_options_locked(
     paths: RuntimePaths,
     options: NodeOptions,
     _lock: NodeLock,
-) -> Result<(), String> {
+) -> Result<RunOutcome, String> {
     let supervisor = Supervisor::open_with_options(paths, options).await?;
     supervisor.run().await
 }
@@ -252,6 +289,19 @@ struct Supervisor {
     progress_pending: BTreeMap<String, PendingProgress>,
     progress_seq: HashMap<String, u64>,
     last_progress_flush_ms: i64,
+    self_update: bool,
+    update_store: UpdateStore,
+    update_offer: Option<UpdateOffer>,
+    update_worker_artifact: Option<String>,
+    update_connected: bool,
+    update_draining: bool,
+    update_restarting_sent: bool,
+    update_retry_attempt: u32,
+    update_retry_at_ms: Option<i64>,
+    update_pending_failure: Option<UpdateStatus>,
+    update_started_marker_written: bool,
+    update_preparer:
+        Option<Arc<dyn Fn(&UpdateOffer) -> Result<(), UpdateWorkerError> + Send + Sync>>,
 }
 
 #[derive(Default)]
@@ -263,6 +313,7 @@ struct DownloadTracker {
 enum LoopOutcome {
     Disconnected,
     Drain,
+    Update(UpdateExit),
 }
 
 impl Supervisor {
@@ -342,6 +393,8 @@ impl Supervisor {
                 pool.ensure_baseline(&active.backend_id, active.revision, now)?;
             }
         }
+        let (update_store, update_pending_failure) =
+            UpdateStore::open(&paths, fh_protocol::version::build_version(), now)?;
         let snapshot = StatusSnapshot::new(node_id.clone(), now);
         Ok(Self {
             paths,
@@ -382,13 +435,26 @@ impl Supervisor {
             progress_pending: BTreeMap::new(),
             progress_seq: HashMap::new(),
             last_progress_flush_ms: 0,
+            self_update: options.self_update,
+            update_store,
+            update_offer: None,
+            update_worker_artifact: None,
+            update_connected: false,
+            update_draining: false,
+            update_restarting_sent: false,
+            update_retry_attempt: 0,
+            update_retry_at_ms: None,
+            update_pending_failure,
+            update_started_marker_written: false,
+            update_preparer: options.update_preparer,
         })
     }
 
     fn refresh_snapshot(&mut self, state: &str, detail: Option<String>, retry_at: Option<i64>) {
         let now = now_ms();
         self.snapshot.heartbeat_ms = now;
-        self.snapshot.draining = self.draining;
+        self.snapshot.draining = self.draining || self.update_draining;
+        self.snapshot.update = self.update_store.snapshot();
         if self.snapshot.connection.state == state {
             self.snapshot.connection.detail = detail;
             self.snapshot.connection.retry_at_ms = retry_at;
@@ -434,11 +500,11 @@ impl Supervisor {
         }
     }
 
-    async fn run(mut self) -> Result<(), String> {
+    async fn run(mut self) -> Result<RunOutcome, String> {
         let mut attempt: u32 = 0;
         loop {
             if self.draining {
-                return self.drain_workers().await;
+                return self.drain_workers().await.map(|_| RunOutcome::Stopped);
             }
             let connection = load_connection(&self.paths)?.ok_or_else(|| {
                 "scheduler is not configured; run fh-console config set first".to_owned()
@@ -447,13 +513,23 @@ impl Supervisor {
                 "scheduler keys are not pinned; run fh-console trust first".to_owned()
             })?;
             let api_key = read_api_key(&self.paths)?;
+            if !self.update_started_marker_written {
+                // Connection file, pins and apikey are readable here; a
+                // relaunched update process signals liveness to the helper.
+                let _ = update::write_started_marker(
+                    &self.paths,
+                    fh_protocol::version::build_version(),
+                );
+                self.update_started_marker_written = true;
+            }
             self.refresh_snapshot("connecting", None, None);
-            let handshake = wss::handshake_with_root(
+            let handshake = wss::handshake_with_root_and_update(
                 &connection.scheduler_url,
                 &api_key,
                 &self.node_id,
                 now_ms(),
                 self.tls_root.as_deref(),
+                self.self_update,
             )
             .await;
             let (mut sender, mut receiver, ack) = match handshake {
@@ -508,12 +584,29 @@ impl Supervisor {
                 self.refresh_snapshot("backoff", Some(error), None);
                 continue;
             }
+            self.update_connected = true;
+            self.update_offer = None;
+            self.update_retry_at_ms = None;
             self.refresh_snapshot(
                 "connected",
                 Some(format!("session {}", ack.session_id)),
                 None,
             );
             let mut startup = vec![self.backend_status_frame(now), self.capacity_frame(now)];
+            if let Some(failure) = self.update_pending_failure.take() {
+                if !failure.version.is_empty() && !failure.target.is_empty() {
+                    startup.push(self.update_status_frame(
+                        &failure.offer_id,
+                        &failure.version,
+                        &failure.target,
+                        &failure.state,
+                        &failure.reason,
+                        failure.bytes_downloaded,
+                        now,
+                    ));
+                }
+                let _ = self.update_store.send_pending_failure();
+            }
             let pending: Vec<Frame> = self.outbox.pending().into_iter().cloned().collect();
             for frame in pending {
                 startup.push(resent(frame));
@@ -531,15 +624,69 @@ impl Supervisor {
             }
             match self.connected_loop(&mut sender, &mut receiver).await? {
                 LoopOutcome::Disconnected => {
+                    self.on_update_disconnected();
                     self.refresh_snapshot("backoff", Some("connection closed".into()), None);
                     attempt = attempt.saturating_add(1);
                     if self.wait_backoff(backoff_delay(attempt)).await {
                         self.draining = true;
                     }
                 }
-                LoopOutcome::Drain => return self.drain_workers().await,
+                LoopOutcome::Drain => {
+                    return self.drain_workers().await.map(|_| RunOutcome::Stopped);
+                }
+                LoopOutcome::Update(exit) => return Ok(RunOutcome::Update(exit)),
             }
         }
+    }
+
+    fn on_update_disconnected(&mut self) {
+        self.update_connected = false;
+        self.update_offer = None;
+        self.update_retry_at_ms = None;
+        if self.update_draining {
+            self.update_draining = false;
+            let _ = self.update_store.revert_draining_to_staged();
+        }
+    }
+
+    fn update_status_frame(
+        &self,
+        offer_id: &str,
+        version: &str,
+        target: &str,
+        state: &str,
+        reason: &str,
+        bytes_downloaded: u64,
+        now: i64,
+    ) -> Frame {
+        let body = UpdateStatus {
+            offer_id: offer_id.to_owned(),
+            version: version.to_owned(),
+            target: target.to_owned(),
+            state: state.to_owned(),
+            reason: reason.to_owned(),
+            bytes_downloaded,
+        };
+        Frame::new(
+            FrameKind::UpdateStatus,
+            fresh_mid(),
+            now,
+            None,
+            serde_json::to_value(body).unwrap_or(Value::Null),
+        )
+    }
+
+    fn current_update_status_frame(&self, now: i64, state: &str, reason: &str) -> Frame {
+        let s = &self.update_store.state;
+        self.update_status_frame(
+            &s.offer_id,
+            &s.target_version,
+            &s.target,
+            state,
+            reason,
+            s.bytes_downloaded,
+            now,
+        )
     }
 
     /// Wait out reconnect backoff while still persisting worker completions.
@@ -639,7 +786,11 @@ impl Supervisor {
                 Next::Worker(None) => return Ok(LoopOutcome::Disconnected),
                 Next::Tick => {
                     let now = now_ms();
-                    self.tick(now, sender).await;
+                    if let Some(exit) = self.tick(now, sender).await {
+                        self.refresh_snapshot("disconnected", Some("updating".into()), None);
+                        sender.close().await;
+                        return Ok(LoopOutcome::Update(exit));
+                    }
                     self.refresh_snapshot("connected", None, None);
                 }
             }
@@ -745,7 +896,7 @@ impl Supervisor {
         ))
     }
 
-    async fn tick(&mut self, now: i64, sender: &mut WsSender) {
+    async fn tick(&mut self, now: i64, sender: &mut WsSender) -> Option<UpdateExit> {
         self.creds.remove_expired(now);
         self.pending_workspaces.retain(|_, spec| !spec.expired(now));
         self.pending_task_env
@@ -756,16 +907,25 @@ impl Supervisor {
             self.last_load = Some(reading);
         }
         let mut frames = self.due_remove_frames(now);
-        if let Some(active) = self.backend.active().cloned() {
-            let _ = self.maybe_scale_active(now);
-            let min_live = self.scheduler_target_slots.unwrap_or(1).max(1) as usize;
-            let _ = self.pool.shrink_idle(
-                &active.backend_id,
-                active.revision,
-                now,
-                self.policy.idle_timeout_ms,
-                min_live,
-            );
+        if self.update_draining {
+            frames.extend(self.update_retry_or_progress_frames(now));
+        } else {
+            if let Some(active) = self.backend.active().cloned() {
+                let _ = self.maybe_scale_active(now);
+                let min_live = self.scheduler_target_slots.unwrap_or(1).max(1) as usize;
+                let _ = self.pool.shrink_idle(
+                    &active.backend_id,
+                    active.revision,
+                    now,
+                    self.policy.idle_timeout_ms,
+                    min_live,
+                );
+            }
+            frames.extend(self.update_retry_or_progress_frames(now));
+        }
+        let mut exit = None;
+        if self.update_draining {
+            exit = self.maybe_commit_update_restart(now, &mut frames);
         }
         frames.push(self.capacity_frame(now));
         if let Some(reading) = self.last_load.clone() {
@@ -795,6 +955,7 @@ impl Supervisor {
                 break;
             }
         }
+        exit
     }
 
     fn take_progress_frames(&mut self, now: i64) -> Vec<Frame> {
@@ -894,7 +1055,11 @@ impl Supervisor {
     fn capacity_frame(&self, now: i64) -> Frame {
         let body = CapacityUpdate {
             node_id: self.node_id.clone(),
-            slots: self.pool.capacity_slots(),
+            slots: if self.update_draining {
+                Vec::new()
+            } else {
+                self.pool.capacity_slots()
+            },
             ts: now,
         };
         Frame::new(
@@ -1042,6 +1207,9 @@ impl Supervisor {
                 self.handle_activate(body, now).await
             }
             FrameKind::ScaleCommand => self.handle_scale_command(frame, now),
+            FrameKind::UpdateOffer => self.handle_update_offer(frame, now),
+            FrameKind::UpdateWithdraw => self.handle_update_withdraw(frame, now),
+            FrameKind::UpdateStatus => Ok(Vec::new()),
             FrameKind::BackendRetire => {
                 verify_control_signature(
                     "backend.retire",
@@ -1107,6 +1275,316 @@ impl Supervisor {
         }
     }
 
+    fn active_update_tasks(&self) -> bool {
+        self.tasks
+            .snapshot()
+            .iter()
+            .any(|t| matches!(t.state.as_str(), "accepted" | "running" | "finishing"))
+    }
+
+    fn update_retry_or_progress_frames(&mut self, now: i64) -> Vec<Frame> {
+        if !self.self_update || self.update_draining {
+            return Vec::new();
+        }
+        if self.update_store.state.state != "downloading" || self.update_worker_artifact.is_some() {
+            return Vec::new();
+        }
+        let Some(offer) = self.update_offer.clone() else {
+            return Vec::new();
+        };
+        if self.update_retry_at_ms.is_some_and(|at| at > now) {
+            return Vec::new();
+        }
+        if offer.expires_at <= now {
+            let _ = self.update_store.mark_auth_expired();
+            self.update_offer = None;
+            self.update_retry_at_ms = None;
+            self.update_worker_artifact = None;
+            if self.update_connected {
+                return vec![self.current_update_status_frame(now, "failed", "auth_expired")];
+            }
+            return Vec::new();
+        }
+        self.update_retry_at_ms = None;
+        self.spawn_update_worker(&offer);
+        Vec::new()
+    }
+
+    fn spawn_update_worker(&mut self, offer: &UpdateOffer) {
+        let artifact_id = offer.artifact_id.clone();
+        let offer_id = offer.offer_id.clone();
+        self.update_worker_artifact = Some(artifact_id.clone());
+        let paths = self.paths.clone();
+        let client = self.http.clone();
+        let tx = self.worker_tx.clone();
+        let offer_clone = offer.clone();
+        if let Some(preparer) = self.update_preparer.clone() {
+            let offer_for_worker = offer.clone();
+            tokio::spawn(async move {
+                let result = tokio::task::spawn_blocking(move || preparer(&offer_for_worker))
+                    .await
+                    .unwrap_or(Err(UpdateWorkerError::Permanent("precheck_failed")));
+                let _ = tx.send(WorkerEvent::UpdateFinished {
+                    offer_id,
+                    artifact_id,
+                    result,
+                });
+            });
+            return;
+        }
+        let staged = update::package_path(&paths, &artifact_id);
+        let use_existing = staged.is_file();
+        let current_exe = std::env::current_exe().ok();
+        tokio::spawn(async move {
+            let result: Result<(), UpdateWorkerError> = if use_existing {
+                let version = offer_clone.version.clone();
+                let digest = offer_clone.digest.clone();
+                let size = offer_clone.size;
+                match tokio::task::spawn_blocking(move || {
+                    let exe = current_exe.ok_or(UpdateWorkerError::Permanent("precheck_failed"))?;
+                    update::verify_and_precheck_staged(&exe, &staged, &digest, size, &version)
+                })
+                .await
+                {
+                    Ok(result) => result,
+                    Err(_) => Err(UpdateWorkerError::Permanent("precheck_failed")),
+                }
+            } else {
+                let progress_tx = tx.clone();
+                let progress_offer = offer_id.clone();
+                let progress_artifact = artifact_id.clone();
+                let expected_size = offer_clone.size;
+                let mut last_emit: Option<std::time::Instant> = None;
+                let downloaded =
+                    update::download_update_package(&client, &paths, &offer_clone, |bytes| {
+                        let should_emit = match last_emit {
+                            None => true,
+                            Some(last) => {
+                                last.elapsed() >= Duration::from_millis(500)
+                                    || bytes == expected_size
+                            }
+                        };
+                        if should_emit {
+                            last_emit = Some(std::time::Instant::now());
+                            let _ = progress_tx.send(WorkerEvent::UpdateProgress {
+                                offer_id: progress_offer.clone(),
+                                artifact_id: progress_artifact.clone(),
+                                bytes_downloaded: bytes,
+                            });
+                        }
+                    })
+                    .await;
+                match downloaded {
+                    Ok(staged_path) => {
+                        let version = offer_clone.version.clone();
+                        match tokio::task::spawn_blocking(move || {
+                            let exe = current_exe
+                                .ok_or(UpdateWorkerError::Permanent("precheck_failed"))?;
+                            update::precheck_update_package(&exe, &staged_path, &version)
+                        })
+                        .await
+                        {
+                            Ok(result) => result,
+                            Err(_) => Err(UpdateWorkerError::Permanent("precheck_failed")),
+                        }
+                    }
+                    Err(error) => Err(error),
+                }
+            };
+            let _ = tx.send(WorkerEvent::UpdateFinished {
+                offer_id,
+                artifact_id,
+                result,
+            });
+        });
+    }
+
+    fn begin_update_draining(&mut self, now: i64) -> Result<Vec<Frame>, String> {
+        self.update_store.mark_draining()?;
+        self.update_draining = true;
+        self.update_retry_at_ms = None;
+        Ok(vec![
+            self.current_update_status_frame(now, "draining", ""),
+            self.capacity_frame(now),
+        ])
+    }
+
+    fn maybe_commit_update_restart(
+        &mut self,
+        now: i64,
+        frames: &mut Vec<Frame>,
+    ) -> Option<UpdateExit> {
+        if self.update_restarting_sent || self.active_update_tasks() {
+            return None;
+        }
+        let offer = self.update_offer.clone()?;
+        if self.update_store.state.state != "draining"
+            || self.update_store.state.target_version != offer.version
+            || self.update_store.state.artifact_id != offer.artifact_id
+        {
+            return None;
+        }
+        let staged_path = update::package_path(&self.paths, &offer.artifact_id);
+        let sized = std::fs::metadata(&staged_path)
+            .map(|meta| meta.len() == offer.size)
+            .unwrap_or(false);
+        if !sized {
+            let _ = self.update_store.mark_permanent_failure("staging_failed");
+            self.update_draining = false;
+            self.update_offer = None;
+            self.update_worker_artifact = None;
+            if self.update_connected {
+                frames.push(self.current_update_status_frame(now, "failed", "staging_failed"));
+            }
+            return None;
+        }
+        if self.update_store.mark_restarting().is_err() {
+            return None;
+        }
+        self.update_restarting_sent = true;
+        frames.push(self.current_update_status_frame(now, "restarting", ""));
+        Some(UpdateExit {
+            version: offer.version,
+            digest: offer.digest,
+            staged_path,
+        })
+    }
+
+    fn handle_update_offer(&mut self, frame: &Frame, now: i64) -> Result<Vec<Frame>, String> {
+        if !self.self_update {
+            return Ok(Vec::new());
+        }
+        verify_control_signature(
+            "update.offer",
+            &frame.mid,
+            frame.ts,
+            &frame.body,
+            &self.scheduler_pub,
+        )
+        .map_err(|_| "protocol: unauthorized".to_owned())?;
+        let offer: UpdateOffer = parse_body(&frame.body)?;
+        let suppressed_version = self.update_store.state.suppressed_version.clone();
+        let suppressed_artifact = self.update_store.state.suppressed_artifact_id.clone();
+        if let Err(reason) = update::validate_offer(
+            &offer,
+            now,
+            fh_protocol::version::build_version(),
+            fh_protocol::version::build_target(),
+            &suppressed_version,
+            &suppressed_artifact,
+        ) {
+            eprintln!("ignored update.offer: {reason}");
+            return Ok(Vec::new());
+        }
+        if self.update_restarting_sent || self.update_store.state.state == "restarting" {
+            return Ok(Vec::new());
+        }
+        if self.update_draining {
+            if self.update_store.state.target_version == offer.version
+                && self.update_store.state.artifact_id == offer.artifact_id
+            {
+                self.update_store.refresh_offer(&offer)?;
+                self.update_offer = Some(offer);
+            }
+            return Ok(Vec::new());
+        }
+        if self.update_store.state.artifact_id == offer.artifact_id
+            && self.update_worker_artifact.as_deref() == Some(offer.artifact_id.as_str())
+        {
+            // A worker launched under an earlier offer continues resuming the
+            // same artifact; only the offer/token binding is refreshed.
+            self.update_store.refresh_offer(&offer)?;
+            self.update_offer = Some(offer);
+            self.update_retry_at_ms = None;
+            return Ok(Vec::new());
+        }
+        let staged = update::package_path(&self.paths, &offer.artifact_id);
+        let part = update::part_path(&self.paths, &offer.artifact_id);
+        let initial_bytes = if staged.is_file() {
+            std::fs::metadata(&staged)
+                .map(|m| m.len().min(offer.size))
+                .unwrap_or(0)
+        } else {
+            std::fs::metadata(&part)
+                .map(|m| m.len().min(offer.size))
+                .unwrap_or(0)
+        };
+        self.update_store.accept_offer(&offer, initial_bytes)?;
+        self.update_offer = Some(offer.clone());
+        self.update_retry_attempt = 0;
+        self.update_retry_at_ms = None;
+        // Any in-flight worker for a different artifact is stale; its late
+        // events are ignored and cleaned up by artifact mismatch.
+        self.update_worker_artifact = None;
+        self.spawn_update_worker(&offer);
+        Ok(vec![self.current_update_status_frame(
+            now,
+            "downloading",
+            "",
+        )])
+    }
+
+    fn handle_update_withdraw(&mut self, frame: &Frame, now: i64) -> Result<Vec<Frame>, String> {
+        if !self.self_update {
+            return Ok(Vec::new());
+        }
+        verify_control_signature(
+            "update.withdraw",
+            &frame.mid,
+            frame.ts,
+            &frame.body,
+            &self.scheduler_pub,
+        )
+        .map_err(|_| "protocol: unauthorized".to_owned())?;
+        let withdraw: UpdateWithdraw = parse_body(&frame.body)?;
+        if self.update_restarting_sent || self.update_store.state.state == "restarting" {
+            return Ok(Vec::new());
+        }
+        let active_match = !self.update_store.state.target_version.is_empty()
+            && self.update_store.state.target_version == withdraw.version
+            && self.update_store.state.artifact_id == withdraw.artifact_id;
+        if active_match {
+            let s = self.update_store.state.clone();
+            self.update_draining = false;
+            self.update_offer = None;
+            self.update_retry_at_ms = None;
+            self.update_worker_artifact = None;
+            self.update_store.clear_for_withdraw(&withdraw.reason)?;
+            let mut frames = Vec::new();
+            if !s.offer_id.is_empty() {
+                frames.push(self.update_status_frame(
+                    &s.offer_id,
+                    &s.target_version,
+                    &s.target,
+                    "idle",
+                    "withdrawn",
+                    0,
+                    now,
+                ));
+            }
+            frames.push(self.capacity_frame(now));
+            return Ok(frames);
+        }
+        if withdraw.reason == "version_deleted"
+            && self.update_store.state.suppressed_version == withdraw.version
+        {
+            self.update_store.state.suppressed_version.clear();
+            self.update_store.state.suppressed_artifact_id.clear();
+            let _ = self.update_store.save();
+        } else if !self.update_store.state.suppressed_artifact_id.is_empty()
+            && self.update_store.state.suppressed_artifact_id == withdraw.artifact_id
+        {
+            self.update_store
+                .clear_suppressed_for(&withdraw.artifact_id)?;
+        }
+        if self.update_store.state.target_version == withdraw.version
+            && self.update_store.state.artifact_id == withdraw.artifact_id
+        {
+            self.update_store.clear_for_withdraw(&withdraw.reason)?;
+        }
+        Ok(Vec::new())
+    }
+
     fn scale_ack_frame(
         &self,
         cmd: &ScaleCommand,
@@ -1142,6 +1620,14 @@ impl Supervisor {
         )
         .map_err(|_| "protocol: unauthorized".to_owned())?;
         let cmd: ScaleCommand = parse_body(&frame.body)?;
+        if self.update_draining {
+            return Ok(vec![self.scale_ack_frame(
+                &cmd,
+                "rejected",
+                Some("update_draining"),
+                now,
+            )]);
+        }
         if !valid_scale_command_id(&cmd.command_id) {
             return Ok(vec![self.scale_ack_frame(
                 &cmd,
@@ -1690,7 +2176,7 @@ impl Supervisor {
                 "unauthorized",
             )]);
         }
-        if self.draining {
+        if self.draining || self.update_draining {
             return Ok(vec![self.reject_task(
                 now,
                 &task_id,
@@ -2607,6 +3093,106 @@ impl Supervisor {
                     "task_id": task_id, "role": role, "digest": digest, "status": if ok { "ok" } else { "failed" }
                 }),
             )],
+            WorkerEvent::UpdateProgress {
+                offer_id: _offer_id,
+                artifact_id,
+                bytes_downloaded,
+            } => {
+                if self.update_worker_artifact.as_deref() != Some(artifact_id.as_str())
+                    || self.update_store.state.artifact_id != artifact_id
+                    || self.update_store.state.state != "downloading"
+                {
+                    return Vec::new();
+                }
+                let _ = self.update_store.set_progress(bytes_downloaded);
+                if self.update_connected {
+                    vec![self.current_update_status_frame(now, "downloading", "")]
+                } else {
+                    Vec::new()
+                }
+            }
+            WorkerEvent::UpdateFinished {
+                offer_id,
+                artifact_id,
+                result,
+            } => {
+                let active = self.update_worker_artifact.as_deref() == Some(artifact_id.as_str())
+                    && self.update_store.state.artifact_id == artifact_id
+                    && !self.update_restarting_sent;
+                if !active {
+                    if self.update_store.state.artifact_id != artifact_id {
+                        let _ =
+                            std::fs::remove_file(update::package_path(&self.paths, &artifact_id));
+                        let _ = std::fs::remove_file(update::part_path(&self.paths, &artifact_id));
+                    }
+                    return Vec::new();
+                }
+                self.update_worker_artifact = None;
+                match result {
+                    Ok(()) => {
+                        let _ = self.update_store.mark_staged();
+                        if self.update_draining {
+                            return Vec::new();
+                        }
+                        if self.update_connected && self.update_offer.is_some() {
+                            let mut frames = Vec::new();
+                            if self.update_connected {
+                                frames.push(self.current_update_status_frame(now, "staged", ""));
+                            }
+                            if let Ok(more) = self.begin_update_draining(now) {
+                                frames.extend(more);
+                            }
+                            frames
+                        } else if self.update_connected {
+                            vec![self.current_update_status_frame(now, "staged", "")]
+                        } else {
+                            Vec::new()
+                        }
+                    }
+                    Err(UpdateWorkerError::AuthExpired) => {
+                        if let Some(offer) = self.update_offer.clone()
+                            && offer.offer_id != offer_id
+                            && offer.artifact_id == artifact_id
+                        {
+                            let progress = self.update_store.state.bytes_downloaded.min(offer.size);
+                            let _ = self.update_store.accept_offer(&offer, progress);
+                            self.update_retry_attempt = 0;
+                            self.update_retry_at_ms = Some(now);
+                            return Vec::new();
+                        }
+                        let _ = self.update_store.mark_auth_expired();
+                        self.update_offer = None;
+                        self.update_retry_at_ms = None;
+                        if self.update_connected {
+                            vec![self.current_update_status_frame(now, "failed", "auth_expired")]
+                        } else {
+                            Vec::new()
+                        }
+                    }
+                    Err(UpdateWorkerError::Transient(message)) => {
+                        eprintln!("update download retry scheduled: {message}");
+                        self.update_retry_attempt = self.update_retry_attempt.saturating_add(1);
+                        let shift = self.update_retry_attempt.min(5);
+                        let delay_ms = (1000u64 << shift).min(30_000) as i64;
+                        self.update_retry_at_ms = Some(now.saturating_add(delay_ms));
+                        if self.update_connected {
+                            vec![self.current_update_status_frame(now, "downloading", "")]
+                        } else {
+                            Vec::new()
+                        }
+                    }
+                    Err(UpdateWorkerError::Permanent(reason)) => {
+                        let _ = self.update_store.mark_permanent_failure(reason);
+                        self.update_offer = None;
+                        self.update_retry_at_ms = None;
+                        if self.update_connected {
+                            vec![self.current_update_status_frame(now, "failed", reason)]
+                        } else {
+                            Vec::new()
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -2798,6 +3384,7 @@ mod tests {
             NodeOptions {
                 extra_root_der: None,
                 executor,
+                ..NodeOptions::default()
             },
         )
         .await
@@ -2806,6 +3393,7 @@ mod tests {
         sup.scheduler_pub = sched_pub;
         sup.task_pub = task_pub;
         sup.lease_expires_at = Some(now_ms() + 100_000);
+        sup.update_connected = true;
         (dir, sup, sched_seed, task_seed)
     }
 
@@ -3404,11 +3992,21 @@ mod tests {
             now + 100_000,
         );
         let envelope = r#"{"v":1,"id":"t_turns_default","kind":"task"}"#;
-        let frame = assign_frame(&task_seed, "t_turns_default", "req-turns-default", "conn-1", envelope);
+        let frame = assign_frame(
+            &task_seed,
+            "t_turns_default",
+            "req-turns-default",
+            "conn-1",
+            envelope,
+        );
         let out = sup.handle_frame(frame, now).await.unwrap();
         assert_eq!(out[0].frame_kind(), Some(FrameKind::TaskAccepted));
         let frames = drain_terminal_frames(&mut sup).await;
-        assert!(frames.iter().any(|f| f.frame_kind() == Some(FrameKind::TaskFinished)));
+        assert!(
+            frames
+                .iter()
+                .any(|f| f.frame_kind() == Some(FrameKind::TaskFinished))
+        );
         {
             let calls = calls.lock().unwrap();
             assert_eq!(calls.len(), 1);
@@ -3427,7 +4025,11 @@ mod tests {
         let out = sup.handle_frame(frame, now).await.unwrap();
         assert_eq!(out[0].frame_kind(), Some(FrameKind::TaskAccepted));
         let frames = drain_terminal_frames(&mut sup).await;
-        assert!(frames.iter().any(|f| f.frame_kind() == Some(FrameKind::TaskFinished)));
+        assert!(
+            frames
+                .iter()
+                .any(|f| f.frame_kind() == Some(FrameKind::TaskFinished))
+        );
         let calls = calls.lock().unwrap();
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[1].max_turns, Some(7));
@@ -3889,5 +4491,366 @@ mod tests {
         assert!(sup.progress_pending.is_empty());
         assert!(!sup.progress_seq.contains_key("t_missing"));
         assert!(sup.take_progress_frames(now_ms() + 10_000).is_empty());
+    }
+
+    fn signed_update_frame(sched_seed: &str, kind: &str, unsigned: Value) -> Frame {
+        let ts = now_ms();
+        let mid = fresh_mid();
+        let domain = control_signing_domain(kind, &mid, ts, &unsigned).unwrap();
+        let sig = sign_bytes(sched_seed, domain.as_bytes()).unwrap();
+        let mut body = unsigned;
+        body["sig"] = json!(sig);
+        let frame_kind = match kind {
+            "update.offer" => FrameKind::UpdateOffer,
+            "update.withdraw" => FrameKind::UpdateWithdraw,
+            _ => FrameKind::UpdateStatus,
+        };
+        Frame::new(frame_kind, mid, ts, None, body)
+    }
+
+    fn sample_update_offer(
+        offer_id: &str,
+        version: &str,
+        target: &str,
+        artifact_id: &str,
+        expires_at: i64,
+    ) -> Value {
+        json!({
+            "offer_id": offer_id,
+            "version": version,
+            "target": target,
+            "artifact_id": artifact_id,
+            "url": format!("https://example.test/api/v1/communicator-artifacts/{artifact_id}"),
+            "token": "secret-offer-download-token",
+            "digest": format!("sha256:{}", "c".repeat(64)),
+            "size": 3,
+            "expires_at": expires_at
+        })
+    }
+
+    fn install_ok_preparer(sup: &mut Supervisor, artifact_id: &str) {
+        let staged = update::package_path(&sup.paths, artifact_id);
+        sup.update_preparer = Some(Arc::new(move |_offer| {
+            if let Some(parent) = staged.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(&staged, b"new").unwrap();
+            Ok(())
+        }));
+    }
+
+    async fn next_update_event(sup: &mut Supervisor) -> WorkerEvent {
+        tokio::time::timeout(Duration::from_secs(5), sup.worker_rx.recv())
+            .await
+            .expect("update worker timeout")
+            .expect("worker channel closed")
+    }
+
+    #[tokio::test]
+    async fn update_offer_validation_rejects_tamper_expiry_target_and_non_higher() {
+        let (_dir, mut sup, sched_seed, _task_seed) = fixture().await;
+        let now = now_ms();
+        let own = fh_protocol::version::build_target();
+        let other = if own == "windows-x86_64" {
+            "linux-x86_64"
+        } else {
+            "windows-x86_64"
+        };
+        install_ok_preparer(&mut sup, "art_0123456789abcdef01234567");
+
+        let valid = signed_update_frame(
+            &sched_seed,
+            "update.offer",
+            sample_update_offer(
+                "up_0123456789abcdef01234567",
+                "0.3.0",
+                own,
+                "art_0123456789abcdef01234567",
+                now + 60_000,
+            ),
+        );
+        let mut tampered = valid.clone();
+        tampered.body["token"] = json!("evil-token");
+        assert!(sup.handle_update_offer(&tampered, now).is_err());
+        assert_eq!(sup.update_store.state.state, "idle");
+
+        let expired = signed_update_frame(
+            &sched_seed,
+            "update.offer",
+            sample_update_offer(
+                "up_0123456789abcdef01234567",
+                "0.3.0",
+                own,
+                "art_0123456789abcdef01234567",
+                now - 1,
+            ),
+        );
+        assert!(sup.handle_update_offer(&expired, now).unwrap().is_empty());
+        let wrong_target = signed_update_frame(
+            &sched_seed,
+            "update.offer",
+            sample_update_offer(
+                "up_0123456789abcdef01234567",
+                "0.3.0",
+                other,
+                "art_0123456789abcdef01234567",
+                now + 60_000,
+            ),
+        );
+        assert!(
+            sup.handle_update_offer(&wrong_target, now)
+                .unwrap()
+                .is_empty()
+        );
+        let not_higher = signed_update_frame(
+            &sched_seed,
+            "update.offer",
+            sample_update_offer(
+                "up_0123456789abcdef01234567",
+                env!("CARGO_PKG_VERSION"),
+                own,
+                "art_0123456789abcdef01234567",
+                now + 60_000,
+            ),
+        );
+        assert!(
+            sup.handle_update_offer(&not_higher, now)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(sup.update_store.state.state, "idle");
+        assert!(sup.update_offer.is_none());
+    }
+
+    #[tokio::test]
+    async fn update_drain_rejects_assignments_waits_for_tasks_and_commits_restart() {
+        let (_dir, mut sup, sched_seed, task_seed) = fixture().await;
+        let now = now_ms();
+        let aid = "art_0123456789abcdef01234567";
+        install_ok_preparer(&mut sup, aid);
+        let offer = signed_update_frame(
+            &sched_seed,
+            "update.offer",
+            sample_update_offer(
+                "up_0123456789abcdef01234567",
+                "0.3.0",
+                fh_protocol::version::build_target(),
+                aid,
+                now + 60_000,
+            ),
+        );
+        let accepted = sup.handle_update_offer(&offer, now).unwrap();
+        assert_eq!(accepted[0].frame_kind(), Some(FrameKind::UpdateStatus));
+        assert_eq!(accepted[0].body["state"], "downloading");
+        assert_eq!(accepted[0].body["offer_id"], "up_0123456789abcdef01234567");
+        let event = next_update_event(&mut sup).await;
+        let frames = sup.handle_worker(event).await;
+        let states: Vec<&str> = frames
+            .iter()
+            .filter(|f| f.frame_kind() == Some(FrameKind::UpdateStatus))
+            .map(|f| f.body["state"].as_str().unwrap())
+            .collect();
+        assert_eq!(states, vec!["staged", "draining"]);
+        assert!(sup.update_draining);
+        assert_eq!(sup.update_store.state.state, "draining");
+        let cap = sup.capacity_frame(now);
+        assert_eq!(cap.body["slots"], json!([]));
+        sup.refresh_snapshot("connected", None, None);
+        assert_eq!(sup.snapshot.update.state, "draining");
+
+        let envelope = r#"{"v":1,"id":"t_drain","kind":"task"}"#;
+        let assign = assign_frame(&task_seed, "t_drain", "req-drain", "conn-1", envelope);
+        let rejected = sup.handle_task_assign(&assign.body, now).await.unwrap();
+        assert_eq!(rejected[0].frame_kind(), Some(FrameKind::TaskReject));
+        assert_eq!(rejected[0].body["reason"], "no_capacity");
+        assert!(!sup.active_update_tasks());
+
+        sup.tasks
+            .put(TaskRecord {
+                task_id: "t_active".into(),
+                request_id: "req-active".into(),
+                backend_id: "gvx-test".into(),
+                revision: 1,
+                state: "running".into(),
+                slot_id: None,
+                accepted_at_ms: now,
+                started_at_ms: Some(now),
+                finished_at_ms: None,
+                session_dir: None,
+                detail: None,
+                workspace: None,
+            })
+            .unwrap();
+        let mut frames = Vec::new();
+        assert!(sup.maybe_commit_update_restart(now, &mut frames).is_none());
+        assert_eq!(sup.update_store.state.state, "draining");
+        sup.tasks
+            .set_state("t_active", "finished", now + 1, None)
+            .unwrap();
+        let exit = sup
+            .maybe_commit_update_restart(now + 1, &mut frames)
+            .unwrap();
+        assert_eq!(exit.version, "0.3.0");
+        assert_eq!(sup.update_store.state.state, "restarting");
+        assert!(frames.iter().any(|f| {
+            f.frame_kind() == Some(FrameKind::UpdateStatus) && f.body["state"] == "restarting"
+        }));
+        assert!(exit.staged_path.is_file());
+    }
+
+    #[tokio::test]
+    async fn update_withdraw_clears_staging_and_reverts_to_idle() {
+        let (_dir, mut sup, sched_seed, _task_seed) = fixture().await;
+        let now = now_ms();
+        let aid = "art_0123456789abcdef01234567";
+        install_ok_preparer(&mut sup, aid);
+        let offer = signed_update_frame(
+            &sched_seed,
+            "update.offer",
+            sample_update_offer(
+                "up_0123456789abcdef01234567",
+                "0.3.0",
+                fh_protocol::version::build_target(),
+                aid,
+                now + 60_000,
+            ),
+        );
+        sup.handle_update_offer(&offer, now).unwrap();
+        let event = next_update_event(&mut sup).await;
+        sup.handle_worker(event).await;
+        assert!(sup.update_draining);
+        let staged = update::package_path(&sup.paths, aid);
+        assert!(staged.is_file());
+        let withdraw = signed_update_frame(
+            &sched_seed,
+            "update.withdraw",
+            json!({
+                "version": "0.3.0",
+                "artifact_id": aid,
+                "reason": "version_deleted"
+            }),
+        );
+        let frames = sup.handle_update_withdraw(&withdraw, now).unwrap();
+        assert!(frames.iter().any(|f| {
+            f.frame_kind() == Some(FrameKind::UpdateStatus)
+                && f.body["state"] == "idle"
+                && f.body["reason"] == "withdrawn"
+        }));
+        assert!(!sup.update_draining);
+        assert!(sup.update_offer.is_none());
+        assert_eq!(sup.update_store.state.state, "idle");
+        assert!(!staged.exists());
+    }
+
+    #[tokio::test]
+    async fn staged_file_is_not_applied_offline_until_a_new_offer_is_validated() {
+        let (_dir, mut sup, sched_seed, _task_seed) = fixture().await;
+        let now = now_ms();
+        let aid = "art_0123456789abcdef01234567";
+        install_ok_preparer(&mut sup, aid);
+        sup.update_connected = false;
+        let offer1 = signed_update_frame(
+            &sched_seed,
+            "update.offer",
+            sample_update_offer(
+                "up_0123456789abcdef01234567",
+                "0.3.0",
+                fh_protocol::version::build_target(),
+                aid,
+                now + 60_000,
+            ),
+        );
+        sup.handle_update_offer(&offer1, now).unwrap();
+        let event = next_update_event(&mut sup).await;
+        let frames = sup.handle_worker(event).await;
+        assert!(frames.is_empty());
+        assert_eq!(sup.update_store.state.state, "staged");
+        assert!(!sup.update_draining);
+        let mut extra = Vec::new();
+        assert!(sup.maybe_commit_update_restart(now, &mut extra).is_none());
+
+        sup.update_connected = true;
+        sup.update_offer = None;
+        let offer2 = signed_update_frame(
+            &sched_seed,
+            "update.offer",
+            sample_update_offer(
+                "up_aaaaaaaaaaaaaaaaaaaaaaaa",
+                "0.3.0",
+                fh_protocol::version::build_target(),
+                aid,
+                now + 60_000,
+            ),
+        );
+        let accepted = sup.handle_update_offer(&offer2, now).unwrap();
+        assert_eq!(accepted[0].body["offer_id"], "up_aaaaaaaaaaaaaaaaaaaaaaaa");
+        let event = next_update_event(&mut sup).await;
+        let frames = sup.handle_worker(event).await;
+        assert!(frames.iter().any(|f| f.body["state"] == "draining"));
+        assert!(sup.update_draining);
+    }
+
+    #[tokio::test]
+    async fn auth_expired_worker_is_refreshed_with_new_offer_before_retry() {
+        let (_dir, mut sup, sched_seed, _task_seed) = fixture().await;
+        let now = now_ms();
+        let aid = "art_0123456789abcdef01234567";
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_for_prep = calls.clone();
+        let staged = update::package_path(&sup.paths, aid);
+        sup.update_preparer = Some(Arc::new(move |_offer| {
+            if calls_for_prep.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                return Err(update::UpdateWorkerError::AuthExpired);
+            }
+            if let Some(parent) = staged.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(&staged, b"new").unwrap();
+            Ok(())
+        }));
+        let offer1 = signed_update_frame(
+            &sched_seed,
+            "update.offer",
+            sample_update_offer(
+                "up_0123456789abcdef01234567",
+                "0.3.0",
+                fh_protocol::version::build_target(),
+                aid,
+                now + 60_000,
+            ),
+        );
+        sup.handle_update_offer(&offer1, now).unwrap();
+        let first_event = next_update_event(&mut sup).await;
+        let offer2 = signed_update_frame(
+            &sched_seed,
+            "update.offer",
+            sample_update_offer(
+                "up_bbbbbbbbbbbbbbbbbbbbbbbb",
+                "0.3.0",
+                fh_protocol::version::build_target(),
+                aid,
+                now + 60_000,
+            ),
+        );
+        assert!(sup.handle_update_offer(&offer2, now).unwrap().is_empty());
+        let refreshed = sup.handle_worker(first_event).await;
+        assert!(refreshed.is_empty());
+        assert_eq!(
+            sup.update_store.state.offer_id,
+            "up_bbbbbbbbbbbbbbbbbbbbbbbb"
+        );
+        assert_eq!(sup.update_store.state.state, "downloading");
+        let retry_frames = sup.update_retry_or_progress_frames(now_ms());
+        assert!(retry_frames.is_empty());
+        assert!(sup.update_worker_artifact.is_some());
+        let second_event = next_update_event(&mut sup).await;
+        let frames = sup.handle_worker(second_event).await;
+        let statuses: Vec<&Frame> = frames
+            .iter()
+            .filter(|f| f.frame_kind() == Some(FrameKind::UpdateStatus))
+            .collect();
+        assert_eq!(statuses[0].body["offer_id"], "up_bbbbbbbbbbbbbbbbbbbbbbbb");
+        assert_eq!(statuses[0].body["state"], "staged");
+        assert!(sup.update_draining);
     }
 }

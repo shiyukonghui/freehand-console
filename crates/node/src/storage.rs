@@ -69,6 +69,10 @@ impl RuntimePaths {
         self.root.join("status.json")
     }
 
+    pub fn update_dir(&self) -> PathBuf {
+        self.root.join("update")
+    }
+
     pub fn unacked_dir(&self) -> PathBuf {
         self.ledger_dir().join("unacked")
     }
@@ -82,6 +86,9 @@ impl RuntimePaths {
             self.ledger_dir(),
             self.unacked_dir(),
             self.sessions_dir(),
+            self.update_dir(),
+            self.update_dir().join("staging"),
+            self.update_dir().join("helper"),
         ] {
             fs::create_dir_all(&dir)
                 .map_err(|error| format!("create {}: {error}", dir.display()))?;

@@ -650,6 +650,7 @@ async fn loopback_wss_handshake_task_upload_and_reconnect_with_real_rungvx() {
         NodeOptions {
             extra_root_der: Some(tls.root_der.clone()),
             executor: None, // real one-shot rungvx driver
+            ..NodeOptions::default()
         },
     ));
     // 1) Real TLS WebSocket handshake with Bearer validation in the server.
@@ -868,6 +869,7 @@ async fn loopback_wss_reconnect_isolates_reused_inbound_mid_by_session() {
         NodeOptions {
             extra_root_der: Some(tls.root_der.clone()),
             executor: None,
+            ..NodeOptions::default()
         },
     ));
 

@@ -5,7 +5,7 @@ use config::{
     ConsoleConfig, ExpectedFingerprints, load_root_certificate_der, normalize_fingerprint_arg,
 };
 use fh_node::bootstrap::{TrustPreview, commit_trust, probe_trust_with_root};
-use fh_node::runtime::{self, NodeOptions};
+use fh_node::runtime::{self, NodeOptions, RunOutcome};
 use fh_node::snapshot::{STATUS_MAX_AGE_MS, SnapshotHealth, read_snapshot, snapshot_health};
 use fh_node::storage::{NodeLock, RuntimePaths, atomic_write_json, default_runtime_dir};
 use fh_node::trust::{load_connection, load_or_create_node_id, read_api_key, save_connection};
@@ -19,6 +19,9 @@ const EXIT_OK: i32 = 0;
 const EXIT_USAGE: i32 = 2;
 const EXIT_NOT_READY: i32 = 3;
 const EXIT_RUNTIME: i32 = 4;
+/// Exit code used after the update helper was launched. The helper waits for
+/// this process to exit and release the runtime lock before replacing files.
+const EXIT_UPDATE_RESTART: i32 = 75;
 
 fn now_ms() -> i64 {
     SystemTime::now()
@@ -60,6 +63,22 @@ fn run(args: Vec<String>) -> i32 {
         eprint!("{}", usage());
         return EXIT_USAGE;
     };
+    if command == "__apply-update" {
+        if args.len() != 2 {
+            return usage_error("__apply-update requires a plan path");
+        }
+        return match fh_node::update::run_update_helper(Path::new(&args[1])) {
+            Ok(()) => EXIT_OK,
+            Err(error) => fail(EXIT_RUNTIME, &error),
+        };
+    }
+    if command == "--version" {
+        if args.len() != 1 {
+            return usage_error("--version does not accept arguments");
+        }
+        println!("fh-console {}", env!("CARGO_PKG_VERSION"));
+        return EXIT_OK;
+    }
     if let Some(guide) = explicit_command_help(&args) {
         print!("{guide}");
         return EXIT_OK;
@@ -97,26 +116,30 @@ fn run(args: Vec<String>) -> i32 {
                 Ok(rt) => rt,
                 Err(error) => return fail(EXIT_RUNTIME, &format!("build runtime: {error}")),
             };
+            let self_update = !run_args.no_self_update;
             match run_args.config {
-                Some(config_path) => rt.block_on(config_run_command(Path::new(&config_path))),
+                Some(config_path) => {
+                    rt.block_on(config_run_command(Path::new(&config_path), self_update))
+                }
                 None => {
                     let options = match run_args.tls_root_der {
                         Some(path) => match load_root_certificate_der(Path::new(&path)) {
                             Ok(der) => NodeOptions {
                                 extra_root_der: Some(der),
                                 executor: None,
+                                self_update,
+                                update_preparer: None,
                             },
                             Err(error) => return fail(EXIT_NOT_READY, &error),
                         },
-                        None => NodeOptions::default(),
+                        None => NodeOptions {
+                            self_update,
+                            ..NodeOptions::default()
+                        },
                     };
-                    match rt.block_on(runtime::run_node_with_options(paths, options)) {
-                        Ok(()) => EXIT_OK,
-                        Err(error) => {
-                            eprintln!("node stopped: {error}");
-                            node_error_exit(&error)
-                        }
-                    }
+                    let paths_for_update = paths.clone();
+                    let outcome = rt.block_on(runtime::run_node_with_options(paths, options));
+                    finish_run_outcome(&paths_for_update, outcome)
                 }
             }
         }
@@ -437,17 +460,28 @@ fn parse_trust_args(args: &[String]) -> Result<TrustArgs, String> {
     })
 }
 
+#[derive(Debug)]
 struct RunArgs {
     config: Option<String>,
     tls_root_der: Option<String>,
+    no_self_update: bool,
 }
 
 fn parse_run_args(args: &[String]) -> Result<RunArgs, String> {
     let mut config = None;
     let mut tls_root_der = None;
+    let mut no_self_update = false;
     let mut index = 0;
     while index < args.len() {
         let flag = args[index].as_str();
+        if flag == "--no-self-update" {
+            if no_self_update {
+                return Err("--no-self-update was provided more than once".to_owned());
+            }
+            no_self_update = true;
+            index += 1;
+            continue;
+        }
         let slot = match flag {
             "--config" => &mut config,
             "--tls-root-der" => &mut tls_root_der,
@@ -466,7 +500,25 @@ fn parse_run_args(args: &[String]) -> Result<RunArgs, String> {
     Ok(RunArgs {
         config,
         tls_root_der,
+        no_self_update,
     })
+}
+
+fn finish_run_outcome(paths: &RuntimePaths, outcome: Result<RunOutcome, String>) -> i32 {
+    match outcome {
+        Ok(RunOutcome::Stopped) => EXIT_OK,
+        Ok(RunOutcome::Update(exit)) => {
+            let original_args: Vec<String> = std::env::args().skip(1).collect();
+            match fh_node::update::launch_update_helper(paths, &exit, original_args, 60_000) {
+                Ok(()) => EXIT_UPDATE_RESTART,
+                Err(error) => fail(EXIT_RUNTIME, &format!("launch update helper: {error}")),
+            }
+        }
+        Err(error) => {
+            eprintln!("node stopped: {error}");
+            node_error_exit(&error)
+        }
+    }
 }
 
 fn node_error_exit(error: &str) -> i32 {
@@ -629,7 +681,7 @@ fn prepare_node_id(paths: &RuntimePaths, configured: Option<&str>) -> Result<(),
     }
 }
 
-async fn config_run_command(config_path: &Path) -> i32 {
+async fn config_run_command(config_path: &Path, self_update: bool) -> i32 {
     let config = match ConsoleConfig::load(config_path) {
         Ok(config) => config,
         Err(error) => return fail(EXIT_NOT_READY, &error),
@@ -684,14 +736,12 @@ async fn config_run_command(config_path: &Path) -> i32 {
     let options = NodeOptions {
         extra_root_der: tls_root_der,
         executor: None,
+        self_update,
+        update_preparer: None,
     };
-    match runtime::run_node_with_options_locked(paths, options, lock).await {
-        Ok(()) => EXIT_OK,
-        Err(error) => {
-            eprintln!("node stopped: {error}");
-            node_error_exit(&error)
-        }
-    }
+    let paths_for_update = paths.clone();
+    let outcome = runtime::run_node_with_options_locked(paths, options, lock).await;
+    finish_run_outcome(&paths_for_update, outcome)
 }
 
 fn status_command(paths: &RuntimePaths, args: &[String], kind: &str) -> i32 {
@@ -787,6 +837,22 @@ fn print_status_text(s: &fh_node::snapshot::StatusSnapshot) {
         ),
         None => println!("load: unavailable"),
     }
+    println!(
+        "update: available={} state={} progress={}/{} reason={}",
+        if s.update.available_version.is_empty() {
+            "none"
+        } else {
+            &s.update.available_version
+        },
+        s.update.state,
+        s.update.bytes_downloaded,
+        s.update.size_bytes,
+        if s.update.reason.is_empty() {
+            "-"
+        } else {
+            &s.update.reason
+        }
+    );
     if let Some(error) = &s.last_error {
         println!("last error: {error}");
     }
@@ -891,11 +957,20 @@ mod tests {
             ])
             .is_err()
         );
-        let run = parse_run_args(&["--config".into(), "console.config.json".into()]).unwrap();
-        assert_eq!(run.config.as_deref(), Some("console.config.json"));
-        assert!(run.tls_root_der.is_none());
+        let parsed_run =
+            parse_run_args(&["--config".into(), "console.config.json".into()]).unwrap();
+        assert_eq!(parsed_run.config.as_deref(), Some("console.config.json"));
+        assert!(parsed_run.tls_root_der.is_none());
+        assert!(!parsed_run.no_self_update);
+        let disabled = parse_run_args(&["--no-self-update".into()]).unwrap();
+        assert!(disabled.no_self_update);
+        assert_eq!(
+            parse_run_args(&["--no-self-update".into(), "--no-self-update".into()]).unwrap_err(),
+            "--no-self-update was provided more than once"
+        );
         assert!(parse_run_args(&["--config".into()]).is_err());
         assert!(parse_run_args(&["--bogus".into()]).is_err());
+        assert_eq!(run(vec!["--version".into()]), EXIT_OK);
     }
 
     #[test]

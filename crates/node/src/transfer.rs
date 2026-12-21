@@ -99,6 +99,29 @@ pub async fn fetch_artifact(
     expected_digest: &str,
     expected_size: u64,
 ) -> Result<DownloadOutcome, DownloadError> {
+    fetch_artifact_with_progress(
+        client,
+        url,
+        token,
+        part_path,
+        expected_digest,
+        expected_size,
+        |_| {},
+    )
+    .await
+}
+
+/// Same HTTPS/Range/digest verified download as `fetch_artifact`, invoking
+/// `on_progress` with the current byte offset as chunks are written.
+pub async fn fetch_artifact_with_progress<F: FnMut(u64)>(
+    client: &reqwest::Client,
+    url: &str,
+    token: &SecretString,
+    part_path: &Path,
+    expected_digest: &str,
+    expected_size: u64,
+    mut on_progress: F,
+) -> Result<DownloadOutcome, DownloadError> {
     validate_download_url(url)?;
     validate_digest(expected_digest)
         .map_err(|_| DownloadError::integrity("manifest digest is invalid"))?;
@@ -196,6 +219,7 @@ pub async fn fetch_artifact(
     };
     let resumed_from = if restarted { 0 } else { offset };
     let mut written = offset;
+    on_progress(written);
     let mut stream = response.bytes_stream();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|error| {
@@ -211,6 +235,7 @@ pub async fn fetch_artifact(
             .await
             .map_err(|error| DownloadError::transient(format!("write partial file: {error}")))?;
         written = next;
+        on_progress(written);
     }
     file.flush()
         .await

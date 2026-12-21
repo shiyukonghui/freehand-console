@@ -8,6 +8,8 @@ pub struct Hello {
     pub node_id: String,
     pub caps: Vec<String>,
     pub client_nonce: String,
+    pub version: String,
+    pub target: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -611,6 +613,95 @@ pub struct ScaleAck {
     pub reason: Option<String>,
 }
 
+/// Signed offer for a communicator self-update. `token` is a bearer
+/// capability and must never be logged, persisted, or included in snapshots.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateOffer {
+    pub offer_id: String,
+    pub version: String,
+    pub target: String,
+    pub artifact_id: String,
+    pub url: String,
+    pub token: String,
+    pub digest: String,
+    pub size: u64,
+    pub expires_at: i64,
+    pub sig: String,
+}
+
+impl std::fmt::Debug for UpdateOffer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UpdateOffer")
+            .field("offer_id", &self.offer_id)
+            .field("version", &self.version)
+            .field("target", &self.target)
+            .field("artifact_id", &self.artifact_id)
+            .field("url", &self.url)
+            .field("token", &"<redacted>")
+            .field("digest", &self.digest)
+            .field("size", &self.size)
+            .field("expires_at", &self.expires_at)
+            .field("sig", &self.sig)
+            .finish()
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateWithdraw {
+    pub version: String,
+    pub artifact_id: String,
+    pub reason: String,
+    pub sig: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateStatus {
+    pub offer_id: String,
+    pub version: String,
+    pub target: String,
+    pub state: String,
+    pub reason: String,
+    pub bytes_downloaded: u64,
+}
+
+pub const UPDATE_STATES: &[&str] = &[
+    "downloading",
+    "staged",
+    "draining",
+    "restarting",
+    "failed",
+    "applied",
+    "idle",
+];
+
+pub fn valid_update_state(state: &str) -> bool {
+    UPDATE_STATES.contains(&state)
+}
+
+/// Stable machine-readable reason codes used by update.status. Empty means
+/// no error/detail for the current state.
+pub const UPDATE_REASONS: &[&str] = &[
+    "",
+    "auth_expired",
+    "integrity_mismatch",
+    "install_dir_not_writable",
+    "apply_failed",
+    "version_mismatch",
+    "staging_failed",
+    "precheck_failed",
+    "withdrawn",
+    "version_deleted",
+    "superseded",
+    "download_retry",
+];
+
+pub fn valid_update_reason(reason: &str) -> bool {
+    UPDATE_REASONS.contains(&reason)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -633,6 +724,86 @@ mod tests {
             expires_at: 1,
         };
         assert!(!format!("{credential:?}").contains("model-secret"));
+        let offer = UpdateOffer {
+            offer_id: "up_1".into(),
+            version: "0.2.0".into(),
+            target: "windows-x86_64".into(),
+            artifact_id: "art_1".into(),
+            url: "https://example/comm".into(),
+            token: "offer-secret-token".into(),
+            digest: "sha256:00".into(),
+            size: 10,
+            expires_at: 20,
+            sig: "sig".into(),
+        };
+        assert!(!format!("{offer:?}").contains("offer-secret-token"));
+    }
+
+    #[test]
+    fn hello_requires_version_and_target() {
+        let value = serde_json::json!({
+            "v": 1, "node_id": "n_1", "caps": ["update"], "client_nonce": "n",
+            "version": "0.2.0", "target": "linux-x86_64"
+        });
+        let hello: Hello = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(hello.version, "0.2.0");
+        assert_eq!(hello.target, "linux-x86_64");
+        let mut missing = value.clone();
+        missing.as_object_mut().unwrap().remove("version");
+        assert!(serde_json::from_value::<Hello>(missing).is_err());
+        let mut missing_target = value;
+        missing_target.as_object_mut().unwrap().remove("target");
+        assert!(serde_json::from_value::<Hello>(missing_target).is_err());
+    }
+
+    #[test]
+    fn update_frames_round_trip_strictly() {
+        let offer = UpdateOffer {
+            offer_id: "up_1".into(),
+            version: "0.2.0".into(),
+            target: "windows-x86_64".into(),
+            artifact_id: "art_1".into(),
+            url: "https://example/comm".into(),
+            token: "tok".into(),
+            digest: format!("sha256:{}", "a".repeat(64)),
+            size: 10,
+            expires_at: 20,
+            sig: "sig".into(),
+        };
+        let value = serde_json::to_value(&offer).unwrap();
+        assert_eq!(
+            serde_json::from_value::<UpdateOffer>(value.clone()).unwrap(),
+            offer
+        );
+        let mut extra = value;
+        extra["extra"] = serde_json::json!(true);
+        assert!(serde_json::from_value::<UpdateOffer>(extra).is_err());
+        let withdraw = UpdateWithdraw {
+            version: "0.2.0".into(),
+            artifact_id: "art_1".into(),
+            reason: "version_deleted".into(),
+            sig: "sig".into(),
+        };
+        let value = serde_json::to_value(&withdraw).unwrap();
+        assert_eq!(
+            serde_json::from_value::<UpdateWithdraw>(value).unwrap(),
+            withdraw
+        );
+        let status = UpdateStatus {
+            offer_id: "up_1".into(),
+            version: "0.2.0".into(),
+            target: "windows-x86_64".into(),
+            state: "downloading".into(),
+            reason: "".into(),
+            bytes_downloaded: 512,
+        };
+        let value = serde_json::to_value(&status).unwrap();
+        assert_eq!(
+            serde_json::from_value::<UpdateStatus>(value).unwrap(),
+            status
+        );
+        assert!(valid_update_state("staged"));
+        assert!(valid_update_reason("integrity_mismatch"));
     }
 
     #[test]
@@ -661,7 +832,12 @@ mod tests {
         assert!(parsed.models.is_empty());
         assert_eq!(parsed.max_turns, None);
         let legacy_encoded = serde_json::to_value(&parsed).unwrap();
-        assert!(!legacy_encoded.as_object().unwrap().contains_key("max_turns"));
+        assert!(
+            !legacy_encoded
+                .as_object()
+                .unwrap()
+                .contains_key("max_turns")
+        );
 
         let mut with_models = legacy.clone();
         with_models["models"] = serde_json::json!([
@@ -677,7 +853,11 @@ mod tests {
         let encoded = serde_json::to_value(&parsed).unwrap();
         let again: TaskAssign = serde_json::from_value(encoded).unwrap();
         assert_eq!(again, parsed);
-        for bad in [serde_json::json!("7"), serde_json::json!(7.5), serde_json::json!(true)] {
+        for bad in [
+            serde_json::json!("7"),
+            serde_json::json!(7.5),
+            serde_json::json!(true),
+        ] {
             let mut invalid = with_models.clone();
             invalid["max_turns"] = bad.clone();
             assert!(serde_json::from_value::<TaskAssign>(invalid).is_err());

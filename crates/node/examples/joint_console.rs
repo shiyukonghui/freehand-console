@@ -59,8 +59,9 @@ async fn main() {
     let options = NodeOptions {
         extra_root_der: Some(root),
         executor: None,
+        ..NodeOptions::default()
     };
-    run_node_with_options(paths, options)
+    let _outcome = run_node_with_options(paths, options)
         .await
         .expect("console node");
 }
