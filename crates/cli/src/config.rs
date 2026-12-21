@@ -1,7 +1,7 @@
 use base64::Engine;
 use fh_node::trust::{normalize_api_key, validate_scheduler_url};
 use fh_protocol::secret::SecretString;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -102,7 +102,7 @@ pub fn normalize_fingerprint_arg(raw: &str, flag: &str) -> Result<String, String
     Ok(raw.to_ascii_lowercase())
 }
 
-fn validate_node_id(raw: &str) -> Result<(), String> {
+pub fn validate_node_id(raw: &str) -> Result<(), String> {
     if raw.is_empty() || raw.len() > 64 {
         return Err("node_id: expected 1..64 characters".to_owned());
     }
@@ -206,6 +206,67 @@ impl ConsoleConfig {
             None => Ok(None),
         }
     }
+}
+
+#[derive(Serialize)]
+struct GeneratedExpected {
+    scheduler_fp: String,
+    task_fp: String,
+}
+
+#[derive(Serialize)]
+struct GeneratedConfig {
+    runtime_dir: String,
+    scheduler_url: String,
+    node_id: String,
+    apikey_file: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tls_root_ca_file: Option<String>,
+    expected: GeneratedExpected,
+}
+
+/// Write the self-contained console.config.json produced by `fh-console init`.
+/// The config lives in the runtime directory root; relative paths are resolved
+/// from that directory by `ConsoleConfig::load`.
+pub fn write_generated_config(
+    path: &Path,
+    scheduler_url: &str,
+    node_id: &str,
+    apikey_file: &str,
+    tls_root_ca_file: Option<&str>,
+    expected: &ExpectedFingerprints,
+) -> Result<(), String> {
+    let scheduler_url =
+        validate_scheduler_url(scheduler_url).map_err(|error| format!("scheduler_url: {error}"))?;
+    validate_node_id(node_id)?;
+    if apikey_file.trim().is_empty() {
+        return Err("apikey_file: must not be empty".to_owned());
+    }
+    let expected = ExpectedFingerprints {
+        scheduler_fp: validate_expected_fp(&expected.scheduler_fp, "expected.scheduler_fp")?,
+        task_fp: validate_expected_fp(&expected.task_fp, "expected.task_fp")?,
+    };
+    let value = GeneratedConfig {
+        runtime_dir: ".".to_owned(),
+        scheduler_url,
+        node_id: node_id.to_owned(),
+        apikey_file: apikey_file.to_owned(),
+        tls_root_ca_file: tls_root_ca_file.map(str::to_owned),
+        expected: GeneratedExpected {
+            scheduler_fp: expected.scheduler_fp,
+            task_fp: expected.task_fp,
+        },
+    };
+    let mut bytes =
+        serde_json::to_vec_pretty(&value).map_err(|error| format!("encode config: {error}"))?;
+    bytes.push(b'\n');
+    fh_node::storage::atomic_write(path, &bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
 }
 
 /// Read a PEM (first CERTIFICATE block) or raw DER root certificate.
@@ -570,5 +631,63 @@ mod tests {
                 .unwrap_err()
                 .contains("DER")
         );
+    }
+
+    #[test]
+    fn generated_config_round_trips_with_relative_runtime_and_certificate() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = dir.path().join("runtime root");
+        fs::create_dir_all(runtime.join("trust")).unwrap();
+        fs::write(runtime.join("trust").join("conn_apikey"), b"key-from-file").unwrap();
+        fs::write(runtime.join("worldtodo-ca.pem"), b"cert-placeholder").unwrap();
+        let config_path = runtime.join("console.config.json");
+        let expected = ExpectedFingerprints {
+            scheduler_fp: "0123456789abcdef".into(),
+            task_fp: "fedcba9876543210".into(),
+        };
+        write_generated_config(
+            &config_path,
+            "wss://scheduler.example:18443/scheduler/ws/",
+            "n_generated_01",
+            "trust/conn_apikey",
+            Some("worldtodo-ca.pem"),
+            &expected,
+        )
+        .unwrap();
+        let loaded = ConsoleConfig::load(&config_path).unwrap();
+        assert_eq!(
+            fs::canonicalize(&loaded.runtime_dir).unwrap(),
+            fs::canonicalize(&runtime).unwrap()
+        );
+        assert_eq!(
+            loaded.scheduler_url,
+            "wss://scheduler.example:18443/scheduler/ws"
+        );
+        assert_eq!(loaded.node_id.as_deref(), Some("n_generated_01"));
+        assert_eq!(
+            loaded.apikey_file.as_deref(),
+            Some(runtime.join("trust").join("conn_apikey").as_path())
+        );
+        assert_eq!(loaded.load_api_key().unwrap().expose(), "key-from-file");
+        assert_eq!(
+            loaded.tls_root_ca_file.as_deref(),
+            Some(runtime.join("worldtodo-ca.pem").as_path())
+        );
+        let loaded_expected = loaded.expected.unwrap();
+        assert_eq!(loaded_expected.scheduler_fp, "0123456789abcdef");
+        assert_eq!(loaded_expected.task_fp, "fedcba9876543210");
+        // Without a certificate the field is omitted and still parses.
+        let no_cert_path = runtime.join("console-no-cert.config.json");
+        write_generated_config(
+            &no_cert_path,
+            "wss://scheduler.example/ws",
+            "n_generated_02",
+            "trust/conn_apikey",
+            None,
+            &expected,
+        )
+        .unwrap();
+        let no_cert = ConsoleConfig::load(&no_cert_path).unwrap();
+        assert!(no_cert.tls_root_ca_file.is_none());
     }
 }

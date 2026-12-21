@@ -11,10 +11,13 @@ pub const OVERVIEW: &str = r#"fh-console - FreeHand 通讯器命令行
 命令:
   config set --scheduler <wss-url>   配置调度器地址，并从标准输入读取连接 apikey
   config show [--json]               查看非敏感连接配置和公钥固定状态
+  init [--scheduler <wss-url>] [--tls-root-der <path>] [--node-id <id>]
+                                     清除旧配置、自动读取运行目录证书、输入 apikey 连接成功后
+                                     在运行目录生成 console.config.json（之后直接 run 即可）
   trust                              交互确认并固定调度器和任务公钥
   trust --scheduler-fp <16hex> --task-fp <16hex> [--tls-root-der <path>]
                                      非交互校验并固定公钥（无需终端）
-  run                                在前台运行通讯器节点
+  run                                在前台运行通讯器节点（运行目录存在 console.config.json 时自动按配置模式启动）
   run --config <file>                按配置文件一次性完成引导并前台运行节点
   run --tls-root-der <path>          手动配置流程下追加私有 CA 根证书
   run --no-self-update               禁用自动更新协议、下载预检与交接（适合 systemd/服务托管）
@@ -25,6 +28,13 @@ pub const OVERVIEW: &str = r#"fh-console - FreeHand 通讯器命令行
   tasks [--json]                     查看任务状态
   plans [--json]                     查看后端移除计划
   help [命令]                        查看总览或指定命令的详细指南
+
+常用流程（一键初始化，推荐）:
+  1. 将 worldtodo-ca.pem 放到运行目录（或放在可执行文件/当前目录，init 会自动发现）
+  2. fh-console init --scheduler wss://scheduler.example/ws
+     按提示输入连接 apikey；握手成功后自动生成运行目录下的 console.config.json
+  3. 以后直接 fh-console run（自动加载运行目录 console.config.json）
+  4. 另开终端执行 fh-console status
 
 常用流程（手动配置）:
   1. fh-console config set --scheduler wss://scheduler.example/ws
@@ -118,6 +128,64 @@ pub const CONFIG_SHOW: &str = r#"查看非敏感连接配置
   3  尚未配置调度器或本地配置无效
 "#;
 
+pub const INIT: &str = r#"一键初始化运行目录并在运行目录生成 console.config.json
+
+用法:
+  fh-console init [--scheduler <wss-url>] [--tls-root-der <path>] [--node-id <id>]
+                  [--scheduler-fp <16hex> --task-fp <16hex>]
+
+参数:
+  --scheduler <wss-url>   调度器地址（必须 wss://）；交互终端未提供时会提示输入
+  --tls-root-der <path>   显式指定私有 CA 根证书（PEM 或 DER）；未提供时自动发现
+  --node-id <id>          可选节点标识（1–64 位字母、数字、点、下划线、短横线）；
+                          缺省时生成新的随机 n_<hex> 并写入 trust/node.json
+  --scheduler-fp <16hex>  可选预期调度器公钥指纹（必须与 --task-fp 同时提供）
+  --task-fp <16hex>       可选预期任务公钥指纹（必须与 --scheduler-fp 同时提供）
+
+连接 apikey:
+  - 只能从标准输入读取，不接受 --api-key 等参数，也不读取环境变量。
+  - 交互终端下提示输入并关闭回显；通过管道运行时读取 stdin 的全部内容。
+  - 不会回显或打印 key 的内容、长度或片段。
+
+执行流程:
+  1. 取得运行目录独占锁（节点运行时拒绝执行）。
+  2. 清除旧配置信息：trust/connection.json、trust/conn_apikey、trust/node.json
+     以及运行目录下的 console.config.json。证书文件、backend/、ledger/、
+     sessions/、status.json 等运行态与任务数据不会被删除。
+  3. 自动读取运行目录中的证书：依次查找运行目录与 certs/ 下的
+     worldtodo-ca.pem/.der/.crt/.cer、ca.pem/.der/.crt/.cer；若都没有，则在
+     运行目录与 certs/ 中查找唯一的 .pem/.der/.crt/.cer 有效证书；若仍没有，
+     则在可执行文件所在目录与当前目录查找上述标准文件名，找到后复制到运行目录。
+     多个有效证书同时存在会报错并要求使用 --tls-root-der 指定。
+  4. 提示输入调度器地址（若未传 --scheduler）和连接 apikey。
+  5. 使用上述 URL、apikey、CA 完成一次 hello/hello_ack 握手。
+  6. 若提供 --scheduler-fp/--task-fp，则比较本地计算的指纹，不一致失败且不写入；
+     未提供时按首次连接观察到的公钥固定（TOFU），并把计算出的两枚指纹写入配置，
+     后续每次启动都会核对。
+  7. 原子写入运行目录下的 console.config.json：包含 runtime_dir "."、
+     scheduler_url、node_id、apikey_file "trust/conn_apikey"、可选的相对证书路径
+     tls_root_ca_file 与 expected 指纹。apikey 明文只保存在 trust/conn_apikey。
+  8. 握手或任一写入失败时会清理本次新建的配置/凭据文件，旧配置已被清除。
+
+生成后的使用:
+  - 直接执行 fh-console run（无参数）：若运行目录存在 console.config.json，
+    会自动按配置模式引导并后台运行；也可显式执行 fh-console run --config <file>。
+  - 再次执行 init 会重新清除旧配置并生成新配置；只更换 apikey 也可直接重跑 init。
+  - 运行后另开终端查询状态仍需把 FH_RUNTIME_DIR 指向同一运行目录。
+
+示例:
+  fh-console init --scheduler wss://scheduler.example/ws
+  Get-Content -Raw .\conn-apikey.txt | fh-console init --scheduler wss://scheduler.example/ws
+  fh-console init --scheduler wss://scheduler.example/ws --tls-root-der .\worldtodo-ca.pem
+  fh-console run
+
+退出码:
+  0  初始化成功并已生成 console.config.json
+  2  参数错误、重复参数或非交互终端缺少 --scheduler
+  3  URL/apikey/node_id/证书无效、握手失败或指纹不一致（已清理新写入的配置文件）
+  4  节点正在运行（运行目录锁被占用）或本地文件写入失败
+"#;
+
 pub const TRUST: &str = r#"确认并固定调度器公钥和任务公钥
 
 用法:
@@ -170,12 +238,19 @@ pub const RUN: &str = r#"在前台运行通讯器节点
 参数:
   --config <file>         配置文件启动：按配置文件一次性完成运行目录引导、节点 ID 写入/核对、
                           连接配置保存、根证书加载、握手校验/公钥固定，然后在前台运行节点
-  --tls-root-der <path>   手动流程下追加一个私有 CA 根证书（PEM 或 DER）；不关闭证书链或主机名校验
+  --tls-root-der <path>   手动流程下追加一个私有 CA 根证书（PEM 或 DER）；不关闭证书链或主机名校验；
+                          提供本参数时强制走手动流程（即使运行目录已有 console.config.json）
   --no-self-update        不声明 update 能力，完全禁用更新协议、下载预检与交接；由 systemd 或 Windows
                           服务等会自动拉起进程的托管方式启动时应使用，避免辅助程序与服务管理器争抢进程
   --config 与 --tls-root-der 互斥（配置内已有 tls_root_ca_file 字段）。
 
-手动流程前置条件（无 --config）:
+自动加载配置（无参数 run）:
+  - 若运行目录存在 console.config.json（由 fh-console init 生成或手动准备），自动按配置模式启动。
+  - 该行为等价于 fh-console run --config <runtime_dir>/console.config.json。
+  - 若不存在 console.config.json，则走下方的手动流程前置条件。
+  - 提供 --tls-root-der 时不自动加载 console.config.json，强制走手动流程。
+
+手动流程前置条件（无 --config 且未自动加载 console.config.json）:
   - 运行目录未被占用。
   - 已配置调度器 URL 和连接 apikey。
   - 已通过 fh-console trust 固定公钥，且与调度器握手返回的公钥一致。
@@ -336,6 +411,7 @@ pub const HELP: &str = r#"查看命令行帮助
   fh-console help <命令>          查看指定命令的详细指南
   fh-console help config set      查看 config set 的详细指南
   fh-console help config show     查看 config show 的详细指南
+  fh-console help init            查看 init 的详细指南
 
 其他等价写法:
   fh-console --help
@@ -343,7 +419,7 @@ pub const HELP: &str = r#"查看命令行帮助
   fh-console config <子命令> --help
 
 可查询的主题:
-  config、config set、config show、trust、run、status、backends、executors、tasks、plans、help
+  config、config set、config show、init、trust、run、status、backends、executors、tasks、plans、help
 
 退出码:
   0  成功
@@ -355,6 +431,7 @@ pub fn topic(name: &str) -> Option<&'static str> {
         "config" => Some(CONFIG),
         "config set" => Some(CONFIG_SET),
         "config show" => Some(CONFIG_SHOW),
+        "init" => Some(INIT),
         "trust" => Some(TRUST),
         "run" => Some(RUN),
         "status" => Some(STATUS),
@@ -377,6 +454,7 @@ mod tests {
             "config",
             "config set",
             "config show",
+            "init",
             "trust",
             "run",
             "status",
@@ -390,6 +468,10 @@ mod tests {
             assert!(text.contains("用法:"), "{topic_name} has no usage section");
         }
         assert!(topic("config set").unwrap().contains("--scheduler"));
+        assert!(topic("init").unwrap().contains("--scheduler"));
+        assert!(topic("init").unwrap().contains("worldtodo-ca.pem"));
+        assert!(topic("init").unwrap().contains("console.config.json"));
+        assert!(topic("init").unwrap().contains("TOFU"));
         assert!(topic("trust").unwrap().contains("交互终端"));
         assert!(topic("trust").unwrap().contains("--scheduler-fp"));
         assert!(topic("trust").unwrap().contains("--tls-root-der"));

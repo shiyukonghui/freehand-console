@@ -31,6 +31,27 @@ cargo run -p fh-cli -- help
 
 在 Unix 系统上产物为 `target/debug/fh-console`。下文统一用 `fh-console` 表示该可执行文件。
 
+## 一键初始化（推荐）
+
+对于已由服务端管理员签发通讯器凭据的部署，可以用 `fh-console init` 一步完成清旧配置、自动发现 CA 证书、握手固定公钥，并在运行目录生成 `console.config.json`：
+
+1. 把服务端提供的私有 CA 证书（如 `worldtodo-ca.pem`）放到运行目录（`FH_RUNTIME_DIR` 或默认运行目录）；也可放在可执行文件所在目录或当前目录，`init` 会自动发现并复制到运行目录。
+2. 执行初始化命令，按提示输入连接 apikey（输入不回显；也支持管道输入）：
+
+~~~powershell
+fh-console init --scheduler wss://scheduler.example/ws
+~~~
+
+3. 握手成功后，运行目录自动生成 `console.config.json`（引用 `trust/conn_apikey` 与运行目录内的 CA 证书，不包含 apikey 明文），同时固定调度器和任务公钥。以后直接启动即可：
+
+~~~powershell
+fh-console run
+~~~
+
+无参数 `run` 检测到运行目录存在 `console.config.json` 时，会自动按配置模式完成引导并运行节点。若需校验已知指纹，可在 `init` 时同时提供 `--scheduler-fp` 与 `--task-fp`（详见下文“init”）。
+
+`init` 会清除旧配置信息：`trust/connection.json`、`trust/conn_apikey`、`trust/node.json` 和运行目录下的 `console.config.json`；证书文件、`backend/`、`ledger/`、`sessions/`、`status.json` 等运行态与任务数据保留。
+
 ## 快速开始
 
 首次连接调度器按以下顺序操作。
@@ -164,10 +185,11 @@ fh-console <命令> [参数...]
 
 | 命令 | 节点未运行 | 节点运行中 |
 |---|---|---|
+| `init` | 可用（清旧配置、生成 `console.config.json`） | 拒绝（运行目录独占锁被占用） |
 | `config set` | 可用 | 拒绝（运行目录独占锁被占用） |
 | `config show` | 可用 | 可用（只读） |
 | `trust` | 可用；交互模式需终端，传入 `--scheduler-fp`/`--task-fp` 可非交互 | 拒绝（运行目录独占锁被占用） |
-| `run` / `run --config` | 启动节点（配置模式先完成引导） | 第二个实例会因锁失败 |
+| `run` / `run --config` | 启动节点（有 `console.config.json` 时无参数 `run` 自动进入配置模式） | 第二个实例会因锁失败 |
 | `status`、`backends`、`executors`、`tasks`、`plans` | 通常返回快照缺失 | 可用（只读快照） |
 
 不存在“提交任务”“取消任务”“创建沙箱”“删除后端”等直接操作命令。这些状态转移只接受来自调度器的已验签消息。
@@ -187,7 +209,7 @@ fh-console <命令> --help
 不带主题时打印全部命令总览；指定主题时打印对应命令的详细使用指南，包括用法、参数、行为、示例和退出码。支持的主题有：
 
 ~~~text
-config、config set、config show、trust、run、status、backends、executors、tasks、plans、help
+config、config set、config show、init、trust、run、status、backends、executors、tasks、plans、help
 ~~~
 
 常用查询方式：
@@ -195,6 +217,7 @@ config、config set、config show、trust、run、status、backends、executors�
 ~~~powershell
 fh-console help config set
 fh-console help config show
+fh-console help init
 fh-console help trust
 fh-console help run
 fh-console help status
@@ -204,6 +227,51 @@ fh-console status --help
 ~~~
 
 帮助命令不读取运行目录、不获取运行锁、不要求节点已配置，输出到标准输出并返回 `0`。未知或多余的帮助主题返回退出码 `2`。
+
+### init
+
+~~~text
+fh-console init [--scheduler <wss-url>] [--tls-root-der <path>] [--node-id <id>]
+                [--scheduler-fp <16hex> --task-fp <16hex>]
+~~~
+
+一步初始化运行目录并生成 `console.config.json`。
+
+- 必须取得运行目录独占锁，节点运行中会拒绝执行。
+- 清除旧配置信息：`trust/connection.json`、`trust/conn_apikey`、`trust/node.json` 及运行目录下的 `console.config.json`；证书文件与 `backend/`、`ledger/`、`sessions/`、`status.json` 等运行态/任务数据保留。
+- 自动读取证书：优先在运行目录与 `certs/` 下依次查找 `worldtodo-ca.pem/.der/.crt/.cer`、`ca.pem/.der/.crt/.cer`；若都没有，则使用这两个目录中唯一的 `.pem/.der/.crt/.cer` 有效证书；若仍没有，则依次检查可执行文件所在目录与当前目录中的上述标准文件名，找到后复制到运行目录。存在多个有效证书会报错，需要 `--tls-root-der` 明确指定。
+- `--scheduler <wss-url>` 在交互终端可省略（按提示输入）；非交互/管道输入时必须提供。连接 apikey 仍只从标准输入读取，交互终端提示并关闭回显，管道运行时读取全部内容，不回显或打印 key。
+- `--node-id <id>` 可选；缺省时生成新的随机 `n_<hex>` 写入 `trust/node.json`，并记录到配置。
+- 使用解析出的 CA、URL 与 apikey 完成一次 `hello`/`hello_ack` 握手。若同时提供 `--scheduler-fp` 与 `--task-fp`，本地计算的两枚指纹必须完全一致；未提供时按首次连接观察到的公钥固定（TOFU），并把计算出的指纹写入生成配置的 `expected` 字段，后续运行时继续校验。
+- 成功后原子写入运行目录下的 `console.config.json`，示例：
+
+~~~json
+{
+  "runtime_dir": ".",
+  "scheduler_url": "wss://scheduler.example/ws",
+  "node_id": "n_0123456789abcdef01234567",
+  "apikey_file": "trust/conn_apikey",
+  "tls_root_ca_file": "worldtodo-ca.pem",
+  "expected": {
+    "scheduler_fp": "0123456789abcdef",
+    "task_fp": "fedcba9876543210"
+  }
+}
+~~~
+
+  `apikey` 明文只保存在 `trust/conn_apikey`，不写入 `console.config.json`。未发现 CA 时省略 `tls_root_ca_file`。
+- 握手/指纹校验/写入失败会清理本次新建的配置和凭据文件（旧配置已被清除），返回非零退出码。
+
+示例：
+
+~~~powershell
+fh-console init --scheduler wss://scheduler.example/ws
+Get-Content -Raw .\conn-apikey.txt | fh-console init --scheduler wss://scheduler.example/ws
+fh-console init --scheduler wss://scheduler.example/ws --tls-root-der .\worldtodo-ca.pem
+fh-console run
+~~~
+
+退出码：参数错误或非交互终端缺少 `--scheduler` 返回 `2`；URL/apikey/node_id/证书无效、握手失败或指纹不一致返回 `3`；运行目录锁冲突或文件写入失败返回 `4`。
 
 ### config set
 
@@ -334,13 +402,14 @@ fh-console run --tls-root-der <path>
 fh-console run --config <file>
 ~~~
 
-在前台运行通讯器节点。支持三种启动形式：
+在前台运行通讯器节点。支持以下启动形式：
 
-- `run`：手动流程，要求运行目录已配置连接并固定公钥；不接受额外参数。
-- `run --tls-root-der <path>`：手动流程下追加私有 CA 根证书（PEM 或 DER）；不关闭证书链或主机名校验。
-- `run --config <file>`：按配置文件一次性完成引导与运行，详见上文“配置文件启动”；`--config` 与 `--tls-root-der` 互斥，配置无效、缺指纹或握手失败返回 `3`。
+- `run`：若运行目录存在 `console.config.json`（通常由 `fh-console init` 生成），自动按配置模式完成引导与运行（等价于 `run --config <runtime_dir>/console.config.json`）；不存在时走手动流程，要求运行目录已配置连接并固定公钥。
+- `run --tls-root-der <path>`：强制走手动流程并追加私有 CA 根证书（PEM 或 DER）；不关闭证书链或主机名校验。
+- `run --config <file>`：显式按指定配置文件一次性完成引导与运行，详见上文“配置文件启动”；`--config` 与 `--tls-root-der` 互斥，配置无效、缺指纹或握手失败返回 `3`。
+- `--no-self-update` 可与上述形式组合。
 
-手动流程启动条件：
+手动流程启动条件（无 `--config` 且运行目录未自动加载 `console.config.json`，或提供了 `--tls-root-der`）：
 
 - 运行目录可取得独占锁；
 - 已配置调度器 URL 和连接 apikey；
@@ -546,6 +615,8 @@ m_plan_1  gvx-win-amd64:36  state=scheduled execute_at=1765086400000 bytes_estim
 ~~~text
 <runtime>/
   .lock                          单实例独占锁
+  console.config.json            `init` 生成（或手动准备）的配置文件
+  worldtodo-ca.pem              `init` 自动发现/复制到运行目录的私有 CA 证书（可选）
   trust/
     connection.json              调度器 URL、已固定公钥和指纹
     conn_apikey                  连接 apikey（单独文件）
@@ -570,12 +641,13 @@ m_plan_1  gvx-win-amd64:36  state=scheduled execute_at=1765086400000 bytes_estim
 
 ~~~powershell
 $env:FH_RUNTIME_DIR = 'D:\freehand-runtime'
-fh-console config set --scheduler wss://scheduler.example/ws
-fh-console trust
+fh-console init --scheduler wss://scheduler.example/ws   # 可先把 worldtodo-ca.pem 放到该目录
 fh-console run
 ~~~
 
-所有手动流程命令和查询命令都读取同一个 `FH_RUNTIME_DIR`；在 A 终端运行节点时，B 终端查询命令也需要使用相同的环境变量。使用 `run --config` 时，节点运行目录取自配置中的 `runtime_dir`（不使用 `FH_RUNTIME_DIR`），因此另开终端的 `status/backends/executors/tasks/plans` 查询仍需把 `FH_RUNTIME_DIR` 设为同一个目录。
+也兼容原手动流程（`config set` → `trust` → `run`）。
+
+所有手动流程命令、`init` 和查询命令都读取同一个 `FH_RUNTIME_DIR`；在 A 终端运行节点时，B 终端查询命令也需要使用相同的环境变量。使用 `run --config` 时，节点运行目录取自配置中的 `runtime_dir`（不使用 `FH_RUNTIME_DIR`），因此另开终端的 `status/backends/executors/tasks/plans` 查询仍需把 `FH_RUNTIME_DIR` 设为同一个目录；`init` 生成的配置位于运行目录且 `runtime_dir` 为 `"."`，所以查询命令与 `fh-console run` 使用同一个 `FH_RUNTIME_DIR` 即可。
 
 运行期间没有热更新入口：修改调度器地址、连接 apikey 或重新确认信任时，先正常停止 `run`，再执行离线命令并重新启动。
 
@@ -595,7 +667,9 @@ fh-console run
 | 现象/信息 | 原因与处理 |
 |---|---|
 | `scheduler is not configured` | 尚未执行 `config set`，先配置调度器 URL 和连接 apikey |
-| `scheduler keys are not pinned` | 已配置连接但未固定公钥，先执行 `fh-console trust` |
+| `multiple TLS root certificates found` | 运行目录或 `certs/` 中存在多个有效证书；删除多余证书或使用 `fh-console init --tls-root-der <path>` 指定 |
+| `init requires --scheduler <wss-url> when stdin is not an interactive terminal` | 管道/非交互方式运行 `init` 时未传 `--scheduler`；补上调度器地址参数 |
+| `scheduler keys are not pinned` | 已配置连接但未固定公钥，先执行 `fh-console trust`（或直接使用 `fh-console init` 重新初始化） |
 | `trust requires an interactive terminal` | 交互模式 `trust` 必须在可交互的终端中执行；无人值守请同时传入 `--scheduler-fp` 与 `--task-fp` 使用非交互模式 |
 | `scheduler fingerprint did not match; nothing was pinned` | 交互输入的调度器指纹与本地计算值不一致，重新核对部署信息后再执行 |
 | `scheduler fingerprint mismatch` / `task fingerprint mismatch` | 配置中的 `expected` 或非交互 `trust` 参数与握手公钥计算值不一致；不会写入固定值，核对服务端 seed、`expected` 或节点凭据后重试 |

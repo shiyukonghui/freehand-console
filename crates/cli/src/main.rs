@@ -3,16 +3,23 @@ mod help;
 
 use config::{
     ConsoleConfig, ExpectedFingerprints, load_root_certificate_der, normalize_fingerprint_arg,
+    write_generated_config,
 };
 use fh_node::bootstrap::{TrustPreview, commit_trust, probe_trust_with_root};
 use fh_node::runtime::{self, NodeOptions, RunOutcome};
 use fh_node::snapshot::{STATUS_MAX_AGE_MS, SnapshotHealth, read_snapshot, snapshot_health};
-use fh_node::storage::{NodeLock, RuntimePaths, atomic_write_json, default_runtime_dir};
-use fh_node::trust::{load_connection, load_or_create_node_id, read_api_key, save_connection};
+use fh_node::storage::{
+    NodeLock, RuntimePaths, atomic_write, atomic_write_json, default_runtime_dir,
+};
+use fh_node::trust::{
+    load_connection, load_or_create_node_id, normalize_api_key, read_api_key, save_connection,
+    validate_scheduler_url,
+};
 use serde::Serialize;
 use serde_json::json;
+use std::fs;
 use std::io::{IsTerminal, Read, Write};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const EXIT_OK: i32 = 0;
@@ -88,6 +95,20 @@ fn run(args: Vec<String>) -> i32 {
     match command {
         "help" | "--help" | "-h" => help_command(&args[1..]),
         "config" => config_command(&paths, &args[1..]),
+        "init" => {
+            let init_args = match parse_init_args(&args[1..]) {
+                Ok(value) => value,
+                Err(message) => return usage_error(&message),
+            };
+            let rt = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(error) => return fail(EXIT_RUNTIME, &format!("build runtime: {error}")),
+            };
+            rt.block_on(init_command(paths, init_args))
+        }
         "trust" => {
             let trust_args = match parse_trust_args(&args[1..]) {
                 Ok(value) => value,
@@ -118,10 +139,9 @@ fn run(args: Vec<String>) -> i32 {
                 Err(error) => return fail(EXIT_RUNTIME, &format!("build runtime: {error}")),
             };
             let self_update = !run_args.no_self_update;
-            match run_args.config {
-                Some(config_path) => {
-                    rt.block_on(config_run_command(Path::new(&config_path), self_update))
-                }
+            let config_path = select_run_config(&run_args, &paths);
+            match config_path {
+                Some(config_path) => rt.block_on(config_run_command(&config_path, self_update)),
                 None => {
                     let options = match run_args.tls_root_der {
                         Some(path) => match load_root_certificate_der(Path::new(&path)) {
@@ -181,7 +201,7 @@ fn help_command(args: &[String]) -> i32 {
                 parts.join(" ")
             );
             eprintln!(
-                "Available topics: config, config set, config show, trust, run, status, backends, executors, tasks, plans, help"
+                "Available topics: config, config set, config show, init, trust, run, status, backends, executors, tasks, plans, help"
             );
             EXIT_USAGE
         }
@@ -200,6 +220,7 @@ fn explicit_command_help(args: &[String]) -> Option<&'static str> {
             Some("show") => help::CONFIG_SHOW,
             _ => help::CONFIG,
         }),
+        "init" => Some(help::INIT),
         "trust" => Some(help::TRUST),
         "run" => Some(help::RUN),
         "status" => Some(help::STATUS),
@@ -505,6 +526,88 @@ fn parse_run_args(args: &[String]) -> Result<RunArgs, String> {
     })
 }
 
+#[derive(Debug)]
+struct InitArgs {
+    scheduler: Option<String>,
+    tls_root_der: Option<String>,
+    node_id: Option<String>,
+    scheduler_fp: Option<String>,
+    task_fp: Option<String>,
+}
+
+fn parse_init_args(args: &[String]) -> Result<InitArgs, String> {
+    let mut scheduler: Option<String> = None;
+    let mut tls_root_der: Option<String> = None;
+    let mut node_id: Option<String> = None;
+    let mut scheduler_fp: Option<String> = None;
+    let mut task_fp: Option<String> = None;
+    let mut index = 0;
+    while index < args.len() {
+        let flag = args[index].as_str();
+        let slot = match flag {
+            "--scheduler" => &mut scheduler,
+            "--tls-root-der" => &mut tls_root_der,
+            "--node-id" => &mut node_id,
+            "--scheduler-fp" => &mut scheduler_fp,
+            "--task-fp" => &mut task_fp,
+            other => return Err(format!("unexpected init argument: {other}")),
+        };
+        index += 1;
+        if index >= args.len() {
+            return Err(format!("{flag} needs a value"));
+        }
+        if slot.is_some() {
+            return Err(format!("{flag} was provided more than once"));
+        }
+        *slot = Some(args[index].clone());
+        index += 1;
+    }
+    if let Some(raw) = scheduler {
+        let normalized =
+            validate_scheduler_url(&raw).map_err(|error| format!("--scheduler: {error}"))?;
+        scheduler = Some(normalized);
+    }
+    if let Some(raw) = node_id {
+        let trimmed = raw.trim().to_owned();
+        config::validate_node_id(&trimmed)?;
+        node_id = Some(trimmed);
+    }
+    match (scheduler_fp.is_some(), task_fp.is_some()) {
+        (true, true) => {
+            let raw_scheduler = scheduler_fp.unwrap_or_default();
+            let raw_task = task_fp.unwrap_or_default();
+            scheduler_fp = Some(normalize_fingerprint_arg(&raw_scheduler, "--scheduler-fp")?);
+            task_fp = Some(normalize_fingerprint_arg(&raw_task, "--task-fp")?);
+        }
+        (false, false) => {}
+        _ => return Err("--scheduler-fp and --task-fp must be provided together".to_owned()),
+    }
+    Ok(InitArgs {
+        scheduler,
+        tls_root_der,
+        node_id,
+        scheduler_fp,
+        task_fp,
+    })
+}
+
+/// Pick the config used by `run`: explicit --config, or auto-discovered
+/// <runtime>/console.config.json unless --tls-root-der keeps the manual flow.
+fn select_run_config(run_args: &RunArgs, paths: &RuntimePaths) -> Option<PathBuf> {
+    if let Some(path) = &run_args.config {
+        return Some(PathBuf::from(path));
+    }
+    if run_args.tls_root_der.is_some() {
+        return None;
+    }
+    let candidate = paths.root().join("console.config.json");
+    if candidate.is_file() {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
 fn finish_run_outcome(paths: &RuntimePaths, outcome: Result<RunOutcome, String>) -> i32 {
     match outcome {
         Ok(RunOutcome::Stopped) => EXIT_OK,
@@ -743,6 +846,372 @@ async fn config_run_command(config_path: &Path, self_update: bool) -> i32 {
     let paths_for_update = paths.clone();
     let outcome = runtime::run_node_with_options_locked(paths, options, lock).await;
     finish_run_outcome(&paths_for_update, outcome)
+}
+
+const CERT_CANDIDATE_NAMES: [&str; 8] = [
+    "worldtodo-ca.pem",
+    "worldtodo-ca.der",
+    "worldtodo-ca.crt",
+    "worldtodo-ca.cer",
+    "ca.pem",
+    "ca.der",
+    "ca.crt",
+    "ca.cer",
+];
+
+/// Path stored in the generated config for a certificate inside the runtime dir.
+fn cert_relative_config_path(root: &Path, source: &Path) -> Option<String> {
+    let root = fs::canonicalize(root).ok()?;
+    let source = fs::canonicalize(source).ok()?;
+    let relative = source.strip_prefix(&root).ok()?;
+    let mut parts: Vec<String> = Vec::new();
+    for component in relative.components() {
+        match component {
+            Component::Normal(value) => parts.push(value.to_string_lossy().into_owned()),
+            _ => return None,
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(parts.join("/"))
+}
+
+fn read_init_certificate(path: &Path) -> Result<(Vec<u8>, Vec<u8>), String> {
+    let bytes = fs::read(path).map_err(|error| {
+        format!(
+            "cannot read TLS root certificate {}: {error}",
+            path.display()
+        )
+    })?;
+    let der = load_root_certificate_der(path)?;
+    Ok((bytes, der))
+}
+
+fn store_certificate_in_runtime(
+    root: &Path,
+    source: &Path,
+    bytes: &[u8],
+) -> Result<String, String> {
+    let name = source
+        .file_name()
+        .and_then(|value| value.to_str())
+        .ok_or_else(|| {
+            format!(
+                "TLS root certificate {} has no valid file name",
+                source.display()
+            )
+        })?;
+    atomic_write(&root.join(name), bytes)?;
+    Ok(name.to_owned())
+}
+
+/// Resolve the extra TLS root certificate for `init`:
+/// explicit --tls-root-der, then standard names in runtime root/certs,
+/// then a single valid certificate file in runtime root/certs, then standard
+/// names next to the executable or in the current working directory (copied
+/// into the runtime directory so the generated config stays self-contained).
+fn resolve_init_certificate(
+    paths: &RuntimePaths,
+    explicit: Option<&str>,
+) -> Result<Option<(String, Vec<u8>)>, String> {
+    if let Some(raw) = explicit {
+        let path = PathBuf::from(raw);
+        let (bytes, der) =
+            read_init_certificate(&path).map_err(|error| format!("--tls-root-der: {error}"))?;
+        let relative = match cert_relative_config_path(paths.root(), &path) {
+            Some(relative) => relative,
+            None => store_certificate_in_runtime(paths.root(), &path, &bytes)?,
+        };
+        return Ok(Some((relative, der)));
+    }
+
+    for subdir in ["", "certs"] {
+        let directory = if subdir.is_empty() {
+            paths.root().to_path_buf()
+        } else {
+            paths.root().join(subdir)
+        };
+        for name in CERT_CANDIDATE_NAMES {
+            let candidate = directory.join(name);
+            if candidate.is_file() {
+                let (_, der) = read_init_certificate(&candidate)?;
+                let relative = if subdir.is_empty() {
+                    name.to_owned()
+                } else {
+                    format!("{subdir}/{name}")
+                };
+                return Ok(Some((relative, der)));
+            }
+        }
+    }
+
+    let mut found: Vec<(String, Vec<u8>)> = Vec::new();
+    for subdir in ["", "certs"] {
+        let directory = if subdir.is_empty() {
+            paths.root().to_path_buf()
+        } else {
+            paths.root().join(subdir)
+        };
+        let entries = match fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(format!("read {}: {error}", directory.display()));
+            }
+        };
+        let mut files: Vec<PathBuf> = entries
+            .filter_map(|entry| entry.ok().map(|value| value.path()))
+            .collect();
+        files.sort();
+        for candidate in files {
+            if !candidate.is_file() {
+                continue;
+            }
+            let extension = candidate
+                .extension()
+                .and_then(|value| value.to_str())
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_default();
+            if !matches!(extension.as_str(), "pem" | "der" | "crt" | "cer") {
+                continue;
+            }
+            if let Ok((_, der)) = read_init_certificate(&candidate) {
+                let name = candidate
+                    .file_name()
+                    .and_then(|value| value.to_str())
+                    .map(str::to_owned)
+                    .ok_or_else(|| {
+                        format!(
+                            "TLS root certificate {} has no valid file name",
+                            candidate.display()
+                        )
+                    })?;
+                let relative = if subdir.is_empty() {
+                    name
+                } else {
+                    format!("{subdir}/{name}")
+                };
+                if !found.iter().any(|(existing, _)| existing == &relative) {
+                    found.push((relative, der));
+                }
+            }
+        }
+    }
+    match found.len() {
+        0 => {}
+        1 => {
+            if let Some(entry) = found.pop() {
+                return Ok(Some(entry));
+            }
+        }
+        _ => {
+            let names: Vec<String> = found.into_iter().map(|(name, _)| name).collect();
+            return Err(format!(
+                "multiple TLS root certificates found in {}: {}; pass --tls-root-der <path> to choose one",
+                paths.root().display(),
+                names.join(", ")
+            ));
+        }
+    }
+
+    let mut fallback_dirs: Vec<PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(parent) = exe.parent()
+    {
+        fallback_dirs.push(parent.to_path_buf());
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        fallback_dirs.push(cwd);
+    }
+    let mut seen: Vec<PathBuf> = Vec::new();
+    let root_canon = fs::canonicalize(paths.root()).ok();
+    for directory in fallback_dirs {
+        if let Ok(canon) = fs::canonicalize(&directory) {
+            if seen.contains(&canon) {
+                continue;
+            }
+            seen.push(canon.clone());
+            if root_canon.as_ref() == Some(&canon) {
+                continue;
+            }
+        }
+        for name in CERT_CANDIDATE_NAMES {
+            let candidate = directory.join(name);
+            if candidate.is_file() {
+                let (bytes, der) = read_init_certificate(&candidate)?;
+                let relative = store_certificate_in_runtime(paths.root(), &candidate, &bytes)?;
+                return Ok(Some((relative, der)));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn clear_init_old_configuration(paths: &RuntimePaths) -> Result<(), String> {
+    for path in [
+        paths.connection_file(),
+        paths.apikey_file(),
+        paths.node_file(),
+        paths.root().join("console.config.json"),
+    ] {
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("remove {}: {error}", path.display())),
+        }
+    }
+    Ok(())
+}
+
+fn cleanup_failed_init(paths: &RuntimePaths) {
+    for path in [
+        paths.connection_file(),
+        paths.apikey_file(),
+        paths.node_file(),
+        paths.root().join("console.config.json"),
+    ] {
+        let _ = fs::remove_file(path);
+    }
+}
+
+fn prompt_scheduler_url() -> Result<String, String> {
+    eprint!("Scheduler WSS URL: ");
+    let _ = std::io::stderr().flush();
+    let mut line = String::new();
+    std::io::stdin()
+        .read_line(&mut line)
+        .map_err(|_| "could not read scheduler URL from stdin".to_owned())?;
+    let value = line.trim();
+    if value.is_empty() {
+        return Err("scheduler URL is empty".to_owned());
+    }
+    validate_scheduler_url(value).map_err(|error| format!("scheduler_url: {error}"))
+}
+
+async fn init_command(paths: RuntimePaths, args: InitArgs) -> i32 {
+    let _lock = match NodeLock::acquire(&paths) {
+        Ok(lock) => lock,
+        Err(error) => return fail(EXIT_RUNTIME, &error),
+    };
+    let scheduler_url = match args.scheduler {
+        Some(value) => value,
+        None => {
+            if !std::io::stdin().is_terminal() {
+                return fail(
+                    EXIT_USAGE,
+                    "init requires --scheduler <wss-url> when stdin is not an interactive terminal",
+                );
+            }
+            match prompt_scheduler_url() {
+                Ok(value) => value,
+                Err(error) => return fail(EXIT_NOT_READY, &error),
+            }
+        }
+    };
+    let certificate = match resolve_init_certificate(&paths, args.tls_root_der.as_deref()) {
+        Ok(value) => value,
+        Err(error) => return fail(EXIT_NOT_READY, &error),
+    };
+    let raw_key = match read_secret_from_stdin("Connection apikey (input hidden): ") {
+        Ok(value) => value,
+        Err(error) => return fail(EXIT_NOT_READY, &error),
+    };
+    let api_key = match normalize_api_key(&raw_key) {
+        Ok(value) => value,
+        Err(error) => return fail(EXIT_NOT_READY, &error),
+    };
+    if let Err(error) = clear_init_old_configuration(&paths) {
+        return fail(EXIT_RUNTIME, &error);
+    }
+    if let Err(error) = prepare_node_id(&paths, args.node_id.as_deref()) {
+        cleanup_failed_init(&paths);
+        return fail(EXIT_NOT_READY, &error);
+    }
+    let node_id = match load_or_create_node_id(&paths) {
+        Ok(value) => value,
+        Err(error) => {
+            cleanup_failed_init(&paths);
+            return fail(EXIT_NOT_READY, &error);
+        }
+    };
+    if let Err(error) = save_connection(&paths, &scheduler_url, api_key.expose(), now_ms()) {
+        cleanup_failed_init(&paths);
+        return fail(EXIT_NOT_READY, &error);
+    }
+    drop(api_key);
+    println!(
+        "cleared old runtime configuration in {}",
+        paths.root().display()
+    );
+    match &certificate {
+        Some((relative, _)) => println!(
+            "TLS root certificate: {}",
+            paths.root().join(relative).display()
+        ),
+        None => println!("TLS root certificate: none found; using system trust store"),
+    }
+    let extra_root_der = certificate.as_ref().map(|(_, der)| der.as_slice());
+    let preview = match probe_trust_with_root(&paths, now_ms(), extra_root_der).await {
+        Ok(preview) => preview,
+        Err(error) => {
+            cleanup_failed_init(&paths);
+            return fail(EXIT_NOT_READY, &error);
+        }
+    };
+    let expected = match (&args.scheduler_fp, &args.task_fp) {
+        (Some(scheduler_fp), Some(task_fp)) => Some(ExpectedFingerprints {
+            scheduler_fp: scheduler_fp.clone(),
+            task_fp: task_fp.clone(),
+        }),
+        _ => None,
+    };
+    let (scheduler_fp, task_fp) = if let Some(expected) = &expected {
+        match verify_and_commit_trust(&paths, &preview, Some(expected), now_ms()) {
+            Ok((scheduler_fp, task_fp, _)) => (scheduler_fp, task_fp),
+            Err(error) => {
+                cleanup_failed_init(&paths);
+                return fail(EXIT_NOT_READY, &error);
+            }
+        }
+    } else {
+        match commit_trust(&paths, &preview, now_ms()) {
+            Ok(trusted) => (trusted.scheduler_fp, trusted.task_fp),
+            Err(error) => {
+                cleanup_failed_init(&paths);
+                return fail(EXIT_NOT_READY, &error);
+            }
+        }
+    };
+    let expected_written = ExpectedFingerprints {
+        scheduler_fp: scheduler_fp.clone(),
+        task_fp: task_fp.clone(),
+    };
+    let config_path = paths.root().join("console.config.json");
+    let tls_relative = certificate.as_ref().map(|(relative, _)| relative.as_str());
+    if let Err(error) = write_generated_config(
+        &config_path,
+        &scheduler_url,
+        &node_id,
+        "trust/conn_apikey",
+        tls_relative,
+        &expected_written,
+    ) {
+        cleanup_failed_init(&paths);
+        return fail(EXIT_RUNTIME, &error);
+    }
+    println!("Scheduler key fingerprint: {scheduler_fp}");
+    println!("Task key fingerprint:      {task_fp}");
+    if expected.is_none() {
+        println!(
+            "No expected fingerprints supplied; pinned the first-connect keys into the generated config (TOFU)."
+        );
+    }
+    println!("scheduler configured: {scheduler_url}");
+    println!("node_id: {node_id}");
+    println!("config written: {}", config_path.display());
+    println!("next: run fh-console run");
+    EXIT_OK
 }
 
 fn status_command(paths: &RuntimePaths, args: &[String], kind: &str) -> i32 {
@@ -1059,10 +1528,12 @@ mod tests {
             run(vec!["help".into(), "config".into(), "show".into()]),
             EXIT_OK
         );
+        assert_eq!(run(vec!["help".into(), "init".into()]), EXIT_OK);
         assert_eq!(run(vec!["help".into(), "trust".into()]), EXIT_OK);
         assert_eq!(run(vec!["help".into(), "run".into()]), EXIT_OK);
         assert_eq!(run(vec!["help".into(), "status".into()]), EXIT_OK);
         assert_eq!(run(vec!["help".into(), "help".into()]), EXIT_OK);
+        assert_eq!(run(vec!["init".into(), "--help".into()]), EXIT_OK);
         assert_eq!(run(vec!["trust".into(), "--help".into()]), EXIT_OK);
         assert_eq!(
             run(vec!["config".into(), "set".into(), "--help".into()]),
@@ -1097,5 +1568,158 @@ mod tests {
             run(vec!["config".into(), "bogus".into(), "--help".into()]),
             EXIT_OK
         );
+    }
+
+    #[test]
+    fn init_argument_parsing_normalizes_and_rejects() {
+        let parsed = parse_init_args(&[
+            "--scheduler".into(),
+            "wss://Scheduler.Example:18443/scheduler/ws/".into(),
+            "--node-id".into(),
+            "  edge-1  ".into(),
+            "--tls-root-der".into(),
+            "C:\\certs\\ca.pem".into(),
+            "--scheduler-fp".into(),
+            "0123456789ABCDEF".into(),
+            "--task-fp".into(),
+            "FEDCBA9876543210".into(),
+        ])
+        .unwrap();
+        assert_eq!(
+            parsed.scheduler.as_deref(),
+            Some("wss://scheduler.example:18443/scheduler/ws")
+        );
+        assert_eq!(parsed.node_id.as_deref(), Some("edge-1"));
+        assert_eq!(parsed.scheduler_fp.as_deref(), Some("0123456789abcdef"));
+        assert_eq!(parsed.task_fp.as_deref(), Some("fedcba9876543210"));
+        assert_eq!(parsed.tls_root_der.as_deref(), Some("C:\\certs\\ca.pem"));
+        assert!(parse_init_args(&[]).unwrap().scheduler.is_none());
+        assert!(parse_init_args(&["--scheduler".into(), "ws://x/ws".into()]).is_err());
+        assert!(parse_init_args(&["--scheduler".into()]).is_err());
+        assert!(parse_init_args(&["--bogus".into()]).is_err());
+        assert!(parse_init_args(&["--scheduler-fp".into(), "0123456789abcdef".into()]).is_err());
+        assert!(
+            parse_init_args(&[
+                "--scheduler-fp".into(),
+                "0123456789abcdef".into(),
+                "--task-fp".into(),
+                "short".into()
+            ])
+            .is_err()
+        );
+        assert!(parse_init_args(&["--node-id".into(), "bad id".into()]).is_err());
+        assert!(
+            parse_init_args(&[
+                "--scheduler".into(),
+                "wss://x/ws".into(),
+                "--scheduler".into(),
+                "wss://y/ws".into()
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn run_auto_loads_generated_config_but_keeps_explicit_modes() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::new(dir.path());
+        let manual = parse_run_args(&[]).unwrap();
+        assert!(select_run_config(&manual, &paths).is_none());
+        let generated = paths.root().join("console.config.json");
+        fs::write(&generated, b"{}").unwrap();
+        assert_eq!(select_run_config(&manual, &paths), Some(generated.clone()));
+        let explicit = parse_run_args(&["--config".into(), "other.json".into()]).unwrap();
+        assert_eq!(
+            select_run_config(&explicit, &paths),
+            Some(PathBuf::from("other.json"))
+        );
+        let legacy = parse_run_args(&["--tls-root-der".into(), "ca.pem".into()]).unwrap();
+        assert!(select_run_config(&legacy, &paths).is_none());
+    }
+
+    fn fake_cert_pem() -> String {
+        use base64::Engine as _;
+        let mut der = vec![0x30, 40];
+        der.extend(std::iter::repeat_n(0x01u8, 40));
+        format!(
+            "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+            base64::engine::general_purpose::STANDARD.encode(&der)
+        )
+    }
+
+    #[test]
+    fn init_certificate_discovery_orders_and_copies() {
+        let pem = fake_cert_pem();
+        // Single arbitrary valid certificate in runtime root.
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::new(dir.path());
+        paths.ensure_layout().unwrap();
+        fs::write(paths.root().join("my-root.crt"), &pem).unwrap();
+        let (relative, der) = resolve_init_certificate(&paths, None).unwrap().unwrap();
+        assert_eq!(relative, "my-root.crt");
+        assert!(!der.is_empty());
+
+        // Standard name preferred over arbitrary cert in root.
+        fs::write(paths.root().join("worldtodo-ca.pem"), &pem).unwrap();
+        let (relative, _) = resolve_init_certificate(&paths, None).unwrap().unwrap();
+        assert_eq!(relative, "worldtodo-ca.pem");
+
+        // certs/ directory standard name.
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::new(dir.path());
+        paths.ensure_layout().unwrap();
+        fs::create_dir_all(paths.root().join("certs")).unwrap();
+        fs::write(paths.root().join("certs").join("ca.der"), fake_cert_pem()).unwrap();
+        let (relative, _) = resolve_init_certificate(&paths, None).unwrap().unwrap();
+        assert_eq!(relative, "certs/ca.der");
+
+        // Multiple valid certificates are ambiguous without --tls-root-der.
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::new(dir.path());
+        paths.ensure_layout().unwrap();
+        fs::write(paths.root().join("a.crt"), &pem).unwrap();
+        fs::write(paths.root().join("b.der"), &pem).unwrap();
+        let error = resolve_init_certificate(&paths, None).unwrap_err();
+        assert!(error.contains("multiple TLS root certificates"));
+        assert!(error.contains("a.crt"));
+        assert!(error.contains("b.der"));
+
+        // Explicit external certificate is copied into the runtime root.
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::new(dir.path().join("rt"));
+        paths.ensure_layout().unwrap();
+        let external = dir.path().join("downloaded-ca.pem");
+        fs::write(&external, &pem).unwrap();
+        let (relative, _) = resolve_init_certificate(&paths, Some(external.to_str().unwrap()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(relative, "downloaded-ca.pem");
+        assert!(paths.root().join("downloaded-ca.pem").is_file());
+    }
+
+    #[test]
+    fn clear_init_old_configuration_keeps_certificates_and_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::new(dir.path());
+        paths.ensure_layout().unwrap();
+        for path in [
+            paths.connection_file(),
+            paths.apikey_file(),
+            paths.node_file(),
+            paths.root().join("console.config.json"),
+        ] {
+            fs::write(&path, b"old").unwrap();
+        }
+        fs::write(paths.root().join("worldtodo-ca.pem"), b"cert").unwrap();
+        fs::write(paths.root().join("status.json"), b"status").unwrap();
+        fs::write(paths.ledger_dir().join("tasks.json"), b"tasks").unwrap();
+        clear_init_old_configuration(&paths).unwrap();
+        assert!(!paths.connection_file().exists());
+        assert!(!paths.apikey_file().exists());
+        assert!(!paths.node_file().exists());
+        assert!(!paths.root().join("console.config.json").exists());
+        assert!(paths.root().join("worldtodo-ca.pem").is_file());
+        assert!(paths.status_file().is_file());
+        assert!(paths.ledger_dir().join("tasks.json").is_file());
     }
 }
